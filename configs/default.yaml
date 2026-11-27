@@ -48,10 +48,14 @@ benchmarks:
 
 budget:
   requests_per_attempt: 30   # successful eval/probe requests; failed requests do not count
-  probe_max_inputs_qwen: 64
-  probe_max_tokens_qwen: 4096
-  probe_max_inputs_d1: 256
+  # Teacher-forced probes (as in the MIT/WSP tool: up to 1,024 texts per pass).
+  probe_max_inputs_qwen: 1024
+  probe_max_tokens_qwen: 32768
+  probe_max_total_tokens_qwen: 262144
+  probe_max_inputs_d1: 1024
   wait_seconds_default: 480  # how long `wsb eval` blocks before returning "still running"
+  # Shown to the editor until a full tuning eval has been measured in the attempt (seconds).
+  full_eval_seconds_estimate: {d1: 20, qwen: 240}
 
 editors:
   codex:
@@ -80,6 +84,9 @@ editors:
       stream_idle_timeout_ms: 1800000        # long thinking turns on local hardware
 
 attempt:
+  # "turns": the MIT CSAIL Exp 8 design (one block per turn, persistent kernel, explanations, handoffs, runs until
+  # the budget is used). "agentic": the editor CLI works freely with its own shell tools in the sandbox.
+  scaffold: turns
   attempts_per_benchmark: 2
   timeout_hours: 8           # wall-clock cap per attempt (agent is killed after this)
   max_resumes: 6             # times the harness re-prompts an agent that stopped before submitting
@@ -107,3 +114,19 @@ sandbox:
   # settings if you want the editor's CPU-side weight analysis to be faster.
   memory: 6g
   cpus: 4
+
+# Settings of the `turns` scaffold (values follow the MIT Exp 8 harness unless noted).
+turns:
+  handoff_every: 40            # fresh conversation every N turns, carrying task + notebook + current edit
+  python_runs_max: 300
+  python_timeout_s: 900
+  output_max_chars: 10000
+  explanation_min_chars: 80    # prose required before a block ("EXPLAIN EVERY STEP"); ~1-2 sentences
+  max_rejections_in_a_row: 2   # an unexplained block is returned unrun at most this many times in a row
+  require_notes_before_forward: true   # a forward block is returned once if notes.md did not change since the last pass
+  submission_rule: best_edit   # MIT notice 003: submit the best measured edit; "may_keep_original" allows no edit
+  max_noblock_in_a_row: 8      # safety (not in MIT): end the session after this many replies without a block
+  max_final_turns: 6           # turns allowed for the final choice after the budget / time is used up
+  max_turns: 1000
+  turn_timeout_s: 7200         # one editor reply
+  max_call_retries: 12

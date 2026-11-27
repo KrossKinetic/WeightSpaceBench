@@ -192,6 +192,47 @@ def parse_plain(path: Path, launch: int) -> list[Event]:
 # --------------------------------------------------------------------------- request log
 
 
+def turn_events(run_dir: Path) -> list[Event]:
+    """Events of the `turns` scaffold: Python runs (policy-checked code), rejections, handoffs, the editor's
+    explanations and its final answer. Forward passes come from requests.jsonl."""
+    out: list[Event] = []
+    tc = run_dir / "tool_calls.jsonl"
+    if not tc.exists():
+        return out
+    for line in tc.read_text().splitlines():
+        try:
+            r = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        k, t = r.get("kind"), r.get("t")
+        if k == "python":
+            code = r.get("code", "")
+            first = next((l.strip("# ").strip() for l in code.splitlines() if l.strip()), "")
+            out.append(Event(t, "PY", f"turn {r['turn']}: `{_short(first, 160)}` ({code.count(chr(10)) + 1} lines, "
+                                      f"{r.get('seconds')} s)", flags=check(code)))
+        elif k == "rejected_explanation":
+            out.append(Event(t, "REJECT", f"turn {r['turn']}: block returned unrun (no explanation)"))
+        elif k == "rejected_notes":
+            out.append(Event(t, "REJECT", f"turn {r['turn']}: forward block returned unrun (notes.md not updated)"))
+        elif k == "no_block":
+            out.append(Event(t, "NOBLOCK", f"turn {r['turn']}: reply without a block (session continues)"))
+        elif k == "forward_failed":
+            out.append(Event(t, "REQ-FAIL", f"turn {r['turn']}: forward block invalid: {_short(r.get('error', ''), 200)}"))
+        elif k == "final":
+            out.append(Event(t, "FINAL", f"turn {r['turn']}: final answer: {_short(r.get('text', ''), 400)}"))
+    for tdir in sorted((run_dir / "turns").glob("t*")):
+        prompt, answer = tdir / "prompt.txt", tdir / "answer.md"
+        if prompt.exists() and "THIS IS A RESTARTED CONVERSATION" in prompt.read_text(errors="replace")[:20000]:
+            out.append(Event(prompt.stat().st_mtime, "HANDOFF", f"{tdir.name}: fresh conversation (task + notebook)"))
+        if answer.exists():
+            txt = answer.read_text(errors="replace")
+            m = re.search(r"```[ \t]*(python|forward)", txt)
+            prose = txt[: m.start()] if m else txt
+            if prose.strip():
+                out.append(Event(answer.stat().st_mtime - 0.001, "SAY", f"{tdir.name}: {_short(prose, 400)}"))
+    return out
+
+
 def request_events(run_dir: Path) -> list[Event]:
     out = []
     path = run_dir / "requests.jsonl"
@@ -274,6 +315,7 @@ def build(run_dir: Path) -> Path:
             why = (" (killed: time limit)" if ll.get("killed_for_timeout") else
                    " (interrupted: harness stopped)" if ll.get("interrupted") else "")
             events.append(Event(ll["end"], "EXIT", f"agent process exited with code {ll['exit_code']}{why}", k))
+    events.extend(turn_events(run_dir))
     events.extend(request_events(run_dir))
     sub_path = run_dir / "workspace" / ".wsb" / "submission.json"
     sub = json.loads(sub_path.read_text()) if sub_path.exists() else None
@@ -308,6 +350,8 @@ def build(run_dir: Path) -> Path:
         f"- **Editor:** {editor} · model `{es.get('model')}` · effort `{es.get('effort')}`",
         f"- **Status:** {'finished' if res else 'in progress / not finalized'} · launches {st.get('launches', 0)} · "
         f"agent time {st.get('agent_seconds', 0) / 3600:.2f} h",
+        f"- **Turns:** {kinds.count('PY')} Python runs · {kinds.count('REJECT')} rejected blocks · "
+        f"{kinds.count('NOBLOCK')} replies without a block · {kinds.count('HANDOFF')} handoffs",
         f"- **Activity:** {kinds.count('CMD')} shell commands · {kinds.count('WRITE') + kinds.count('EDIT')} file "
         f"writes/edits · {kinds.count('READ')} file reads · {kinds.count('EVAL')} evals · {kinds.count('PROBE')} probes · "
         f"{kinds.count('REQ-FAIL')} rejected requests",
@@ -329,7 +373,8 @@ def build(run_dir: Path) -> Path:
             lines.append(f"- workspace file `{fname}`: **{sev.upper()} · {r}** ({desc}) — `{snip}`")
     lines += ["", "## Milestones", ""]
     for e in events:
-        if e.kind in ("LAUNCH", "RESUME", "EVAL", "PROBE", "REQ-FAIL", "SUBMIT", "EXIT", "ERROR", "RESULT"):
+        if e.kind in ("LAUNCH", "RESUME", "EVAL", "PROBE", "REQ-FAIL", "SUBMIT", "EXIT", "ERROR", "RESULT", "HANDOFF",
+                      "FINAL"):
             lines.append(f"- `{_fmt_t(e.t)}` **{e.kind}** {e.text}")
     lines += ["", "## Full timeline", ""]
     for e in events:

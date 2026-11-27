@@ -111,7 +111,7 @@ def _descriptions(cfg, bench, target, base_ckpt):
                  "`model.language_model.layers.7.mlp.down_proj` (its input = the 3584 MLP neurons) or "
                  "`model.language_model.layers.7` (residual stream after block 7); both inputs and outputs of "
                  "each captured module are saved.")
-        minutes = "3-5 minutes (fewer for subsets)"
+        minutes = "3-5 minutes (less for subsets; the first eval on a new subset also runs the original weights on it once)"
     else:
         tdesc = ("d1-omni-600M (Liquid AI): a decision model. A bidirectional LFM2 trunk (16 blocks: 10 short-"
                  "convolution + 6 GQA attention, hidden 1024) reads `<state> <question> <option markers>`; a "
@@ -127,7 +127,7 @@ def _descriptions(cfg, bench, target, base_ckpt):
                  "(see spec.json -> request_format for exactly how benchmark items are posed). Capture paths are "
                  "module names such as `encoder.layers.3`, `encoder.layers.3.feed_forward.w2`, "
                  "`head.head.layers.0`; both inputs and outputs of each captured module are saved.")
-        minutes = "under a minute"
+        minutes = "15-30 seconds"
     bdesc = {
         "gsm8k": ("GSM8K grade-school math word problems. The user message is the question followed by "
                   f"`{B.GSM8K_SUFFIX.strip()}`. Score: the final number (last \\boxed{{}}, else the last number) "
@@ -162,6 +162,7 @@ def prepare_workspace(cfg, bench, editor, run_dir: Path, base_ckpt: BaseCheckpoi
         "wait_seconds_default": cfg["budget"]["wait_seconds_default"],
         "budget_total": cfg["budget"]["requests_per_attempt"],
         "eval_settings": {k: v for k, v in cfg["benchmarks"][bench].items() if k != "target"},
+        "scaffold": scaffold_of(cfg, editor),
     })
     if target == "d1":
         labels = B.load_massive_labels(cfg)
@@ -187,11 +188,25 @@ def prepare_workspace(cfg, bench, editor, run_dir: Path, base_ckpt: BaseCheckpoi
         bench_description=bdesc, n_tuning=len(tuning), base_acc=base_acc, eval_setup=setup,
         budget=cfg["budget"]["requests_per_attempt"], probe_description=probe, eval_minutes=minutes,
         wait_seconds=cfg["budget"]["wait_seconds_default"], timeout_hours=cfg["attempt"]["timeout_hours"])
+    if scaffold_of(cfg, editor) == "turns":
+        from . import prompts
+
+        (ws / "TASK.md").write_text(prompts.render(cfg, bench, len(tuning)))
+        (ws / "notes.md").write_text("")
+        return ws
     (ws / "TASK.md").write_text(task)
     (ws / "AGENTS.md").write_text("See /work/TASK.md for your task and rules.\n")
     (ws / "CLAUDE.md").write_text("See /work/TASK.md for your task and rules.\n")
     (ws / "NOTES.md").write_text("# Notes\n")
     return ws
+
+
+def scaffold_of(cfg, editor) -> str:
+    if editor == "selftest":
+        return "agentic"
+    if editor == "scripted":
+        return "turns"
+    return cfg["attempt"].get("scaffold", "agentic")
 
 
 def _numel(shape):
@@ -238,6 +253,46 @@ def set_editor_overrides(cfg, editor, model: str | None, effort: str | None) -> 
         e[_effort_key(cfg, editor)] = effort
 
 
+class _LiveMonitor:
+    """Terminal milestones that the eval worker cannot see: the submission and new policy flags. Also keeps
+    ACTIVITY.md fresh (rebuilt at most every 30 s)."""
+
+    def __init__(self, run_dir: Path, ws: Path, every: float = 30.0):
+        self.run_dir, self.ws, self.every, self.last = run_dir, ws, every, 0.0
+        self.submitted = (ws / ".wsb" / "submission.json").exists()
+        self.seen = self._flag_keys()  # flags from earlier launches were already reported
+
+    def _flag_keys(self) -> set:
+        f = self.run_dir / "activity.jsonl"
+        if not f.exists():
+            return set()
+        events = [json.loads(l) for l in f.read_text().splitlines() if l.strip()]
+        return {(e["t"], e["kind"], e["text"], fl["rule"]) for e in events for fl in e.get("flags", [])}
+
+    def tick(self, force: bool = False) -> None:
+        if not force and time.time() - self.last < self.every:
+            return
+        self.last = time.time()
+        try:
+            sub = self.ws / ".wsb" / "submission.json"
+            if not self.submitted and sub.exists():
+                self.submitted = True
+                s = json.loads(sub.read_text())
+                log(f"  ▸ SUBMITTED checkpoint `{s.get('source')}`: {str(s.get('note', ''))[:200]}")
+            if _build_activity(self.run_dir) is None:
+                return
+            events = [json.loads(l) for l in (self.run_dir / "activity.jsonl").read_text().splitlines() if l.strip()]
+            for e in events:
+                for fl in e.get("flags", []):
+                    key = (e["t"], e["kind"], e["text"], fl["rule"])
+                    if key not in self.seen:
+                        self.seen.add(key)
+                        log(f"  ⚠ POLICY FLAG {fl['severity'].upper()} · {fl['rule']} in {e['kind']}: "
+                            f"{fl['snippet'][:160]}  (see ACTIVITY.md)")
+        except Exception:  # noqa: BLE001 - terminal output must never break a run
+            pass
+
+
 def _note_session(st: dict, editor: str, transcript: Path) -> bool:
     sid = S.session_id_from_transcript(editor, transcript)
     if sid and (not st["sessions"] or st["sessions"][-1] != sid):
@@ -271,6 +326,35 @@ def _recover_interrupted_launch(run_dir: Path, st: dict, editor: str) -> None:
     log(f"recovered interrupted launch #{cur['launch']} from the previous harness process")
 
 
+def _run_turns(cfg, bench, editor, attempt, model, base_ckpt, sp, run_dir, ws, worker, st, st_path, model_dir,
+               container) -> dict:
+    from .turns import TurnDriver
+
+    scripted = None
+    if editor == "scripted":
+        scripted = list(cfg["editors"]["scripted"]["replies"])
+    st["scaffold"] = "turns"
+    write_json(st_path, st)
+    drv = TurnDriver(cfg, bench, editor, run_dir, ws, worker, model_dir, container,
+                     (ws / "TASK.md").read_text(), scripted=scripted)
+    if drv.st["turn"] or worker.state["used"]:
+        log("=" * 78)
+        log(f"CONTINUING an unfinished attempt at turn {drv.st['turn']}: {worker.state['used']}/{worker.limit} forward "
+            f"passes and {drv.st['runs']} Python runs used. It resumes with a handoff (fresh conversation, notebook "
+            f"carried over). To start over instead, stop now (Ctrl+C) and re-run with --force.")
+        log("=" * 78)
+    live = _LiveMonitor(run_dir, ws)
+    t0 = time.time()
+    try:
+        drv.run(live=live)
+    finally:
+        st["agent_seconds"] = st.get("agent_seconds", 0.0) + (time.time() - t0)
+        st["turns"], st["python_runs"], st["handoffs"] = drv.st["turn"], drv.st["runs"], drv.st["handoffs"]
+        write_json(st_path, st)
+        _build_activity(run_dir)
+    return finalize(cfg, bench, editor, attempt, model, base_ckpt, sp, run_dir, ws, worker, st)
+
+
 def _tee_with_times(stream, transcript: Path) -> None:
     times = transcript.with_suffix(".times")
     with open(transcript, "wb") as out, open(times, "w") as tf:
@@ -302,7 +386,8 @@ def run_attempt(cfg, bench: str, editor: str, attempt: int, model=None, force=Fa
     baseline(cfg, bench, model=model)
     base_rows = _read_rows(p(cfg, "data") / "cache" / f"baseline_{bench}_tuning.jsonl")
     ws = prepare_workspace(cfg, bench, editor, run_dir, base_ckpt, sp.tuning, base_rows)
-    worker = EvalWorker(cfg, bench, model, base_ckpt, sp.tuning, base_rows, run_dir, ws)
+    worker = EvalWorker(cfg, bench, model, base_ckpt, sp.tuning, base_rows, run_dir, ws,
+                        announce=lambda m: log(f"  ▸ {m}"))
     model_dir = S.staged_model_dir(cfg, target)
     home = run_dir / "agent_home"
     home.mkdir(exist_ok=True)
@@ -318,6 +403,9 @@ def run_attempt(cfg, bench: str, editor: str, attempt: int, model=None, force=Fa
         raise SystemExit(f"{run_dir} was started with {st['editor_settings']}, not {es}")
     container = f"wsb-{bench}-{editor_label(cfg, editor)}-{attempt}"
     log(f"attempt {bench}/{editor}/{attempt}: model={es['model']} effort={es['effort']} workspace {ws}")
+    if scaffold_of(cfg, editor) == "turns":
+        return _run_turns(cfg, bench, editor, attempt, model, base_ckpt, sp, run_dir, ws, worker, st, st_path,
+                          model_dir, container)
     _recover_interrupted_launch(run_dir, st, editor)
     if st["launches"] or worker.state["used"]:
         sid0 = st["sessions"][-1] if st["sessions"] else None
@@ -327,6 +415,7 @@ def run_attempt(cfg, bench: str, editor: str, attempt: int, model=None, force=Fa
         log("To start this attempt over from scratch instead, stop now (Ctrl+C) and re-run with --force.")
         log("=" * 78)
     write_json(st_path, st)
+    live = _LiveMonitor(run_dir, ws)
 
     while True:
         # Never overwrite a transcript: launch numbers follow the transcript files on disk.
@@ -360,6 +449,7 @@ def run_attempt(cfg, bench: str, editor: str, attempt: int, model=None, force=Fa
         t_launch = time.time()
         st["current_launch"] = {"launch": st["launches"], "start": t_launch, "prompt": prompt}
         write_json(st_path, st)  # lets `wsbench activity` render a run while it is still going
+        worker.start_clock(st["agent_seconds"], t_launch)
         with open(run_dir / "agent_stderr.log", "a") as err:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, env=env)
             # Copy the raw event stream to the transcript and record when each line arrived (the CLIs' JSON
@@ -373,8 +463,11 @@ def run_attempt(cfg, bench: str, editor: str, attempt: int, model=None, force=Fa
                     worker.poll_once()
                     if time.time() - last_sid_check > 5:  # save the session id as soon as it appears
                         last_sid_check = time.time()
+                        worker._save_state()  # keeps the elapsed-time status line current
                         if _note_session(st, editor, transcript):
                             write_json(st_path, st)
+                            log(f"  ▸ session {st['sessions'][-1]} (a Ctrl+C now can be resumed)")
+                    live.tick()
                     if st["agent_seconds"] + (time.time() - t_launch) > timeout:
                         log("time limit reached; stopping agent")
                         if not host_mode:
@@ -402,6 +495,7 @@ def run_attempt(cfg, bench: str, editor: str, attempt: int, model=None, force=Fa
         worker.poll_once()
         _end_launch(st, t_launch, proc.returncode, killed, prompt, editor, transcript)
         write_json(st_path, st)
+        live.tick(force=True)
         _build_activity(run_dir)
         submitted = (ws / ".wsb" / "submission.json").exists()
         exhausted = worker.state["used"] >= worker.limit

@@ -16,6 +16,8 @@ import json
 import os
 import time
 import traceback
+
+import numpy as np
 from pathlib import Path
 from typing import Any
 
@@ -31,8 +33,9 @@ def write_json(path: Path, obj: Any) -> None:
 
 class EvalWorker:
     def __init__(self, cfg: dict, bench: str, target, base: BaseCheckpoint, tuning: list[dict],
-                 base_rows: list[dict], run_dir: Path, workspace: Path):
+                 base_rows: list[dict], run_dir: Path, workspace: Path, announce=None):
         self.cfg, self.bench, self.target, self.base = cfg, bench, target, base
+        self.announce = announce or (lambda msg: None)  # one-line milestone messages for the terminal
         self.bcfg = cfg["benchmarks"][bench]
         self.tuning = {it["id"]: it for it in tuning}
         self.tuning_order = [it["id"] for it in tuning]
@@ -48,6 +51,12 @@ class EvalWorker:
         self.ckpt_dir = self.run_dir / "checkpoints"
         self.ckpt_dir.mkdir(exist_ok=True)
         self.limit = cfg["budget"]["requests_per_attempt"]
+        # Clock shown to the editor in every tool response (information only): agent time across launches.
+        self.time_limit = cfg["attempt"]["timeout_hours"] * 3600
+        self.clock_base, self.launch_start = 0.0, None
+        self.request_label = "requests"
+        est = cfg["budget"].get("full_eval_seconds_estimate", {})
+        self.full_eval_seconds = float(est.get(target.kind, 60)) if hasattr(target, "kind") else 60.0
         st = json.loads(self.state_path.read_text()) if self.state_path.exists() else {"used": 0, "next_eval": 1,
                                                                                          "done": []}
         self.state = st
@@ -55,10 +64,25 @@ class EvalWorker:
 
     # ----------------------------------------------------------------- state
 
+    def start_clock(self, agent_seconds_so_far: float, launch_start: float) -> None:
+        self.clock_base, self.launch_start = agent_seconds_so_far, launch_start
+        self._save_state()
+
+    def elapsed(self) -> float:
+        return self.clock_base + (time.time() - self.launch_start if self.launch_start else 0.0)
+
+    def status_line(self) -> str:
+        used = self.state["used"]
+        return (f"elapsed {_hm(self.elapsed())} of {_hm(self.time_limit)} · {self.request_label} {used}/{self.limit} used "
+                f"({self.limit - used} left) · one full tuning eval takes about {_dur(self.full_eval_seconds)}")
+
     def _save_state(self, busy: str | None = None) -> None:
         write_json(self.state_path, self.state)
-        write_json(self.q / "status.json", {"budget_total": self.limit, "budget_used": self.state["used"],
+        write_json(self.q / "status.json", {"status": self.status_line(), "budget_total": self.limit,
+                                             "budget_used": self.state["used"],
                                              "budget_remaining": self.limit - self.state["used"],
+                                             "elapsed_seconds": round(self.elapsed()),
+                                             "time_limit_seconds": self.time_limit,
                                              "busy_with": busy, "updated": time.time()})
 
     def _log(self, entry: dict) -> None:
@@ -116,10 +140,32 @@ class EvalWorker:
         resp["budget_remaining"] = self.limit - self.state["used"]
         self.state["done"].append(rid)
         self._save_state()
+        resp = {"status": self.status_line(), **resp}
         write_json(self.q / "responses" / f"{rid}.json", resp)
         self._log({"id": rid, "kind": kind, "counted": counted, "request": req,
                    "summary": resp.get("summary"), "error": resp.get("error"), "t": time.time(),
                    "seconds": resp["seconds"]})
+        try:
+            self.announce(self._milestone(kind, req, resp, counted))
+        except Exception:  # noqa: BLE001 - terminal output must never break a run
+            pass
+
+    def _milestone(self, kind, req, resp, counted) -> str:
+        left = f"[{resp['budget_remaining']}/{self.limit} left, {resp['seconds']:.0f}s]"
+        note = f' - "{req.get("note")[:80]}"' if req.get("note") else ""
+        if not counted:
+            return f"request rejected, not counted: {str(resp.get('error'))[:160]} {left}"
+        k, s = resp.get("request_number"), resp.get("summary") or {}
+        ed = resp.get("edit_summary") or {}
+        edits = f"{ed.get('n_tensors_edited', 0)} tensors / {ed.get('changed_parameters', 0):,} params edited"
+        if kind == "eval":
+            vo = s.get("vs_original") or {}
+            scope = "full tuning set" if not req.get("ids") else f"{len(req['ids'])} tuning items"
+            return (f"eval #{k} ({scope}; {edits}): {s.get('accuracy'):.4f} vs original "
+                    f"{vo.get('original_accuracy', float('nan')):.4f} (Δ {vo.get('delta', 0):+.4f} ± "
+                    f"{vo.get('paired_se', 0):.4f}, fixed {vo.get('fixed')} / broken {vo.get('broken')}) {left}{note}")
+        caps = ", ".join(req.get("capture") or []) or "no activations"
+        return f"probe #{k}: {len(req.get('inputs') or [])} inputs, {caps[:120]} {left}{note}"
 
     # ----------------------------------------------------------------- kinds
 
@@ -132,8 +178,11 @@ class EvalWorker:
         ids = [i for i in self.tuning_order if i in wanted]  # canonical order => deterministic batching
         base_rows = self.base_rows if len(ids) == len(self.tuning_order) else self._original_on(ids, k)
         self.target.set_overlay(overlay)
+        t_eval = time.time()
         rows = self.target.evaluate(self.bench, [self.tuning[i] for i in ids], self.bcfg,
                                     progress=lambda d, n: self._save_state(busy=f"eval #{k}: {d}/{n}"))
+        if len(ids) == len(self.tuning_order):
+            self.full_eval_seconds = time.time() - t_eval  # measured, replaces the configured estimate
         out = self.ws / "evals" / f"eval_{k:03d}.jsonl"
         with open(out, "w") as f:
             for r in rows:
@@ -143,7 +192,32 @@ class EvalWorker:
         summary = B.summarize(self.bench, rows, base_rows)
         if "vs_original" in summary:
             summary["vs_original"]["original_run_with_identical_batching"] = True
-        return {"summary": summary, "per_item_file": f"evals/eval_{k:03d}.jsonl", "note": req.get("note", "")}
+        resp = {"summary": summary, "per_item_file": f"evals/eval_{k:03d}.jsonl", "note": req.get("note", "")}
+        acts = req.get("activations")
+        if acts:
+            resp["activations_file"] = self._eval_activations(k, acts, ids, rows)
+        return resp
+
+    def _eval_activations(self, k: int, spec: dict, ids: list[str], rows: list[dict]) -> str:
+        """Activations of the (edited) model on every evaluated item, saved with ids and grades."""
+        items = [self.tuning[i] for i in ids]
+        busy = lambda d, n: self._save_state(busy=f"eval #{k} activations: {d}/{n}")  # noqa: E731
+        if self.target.kind == "d1":
+            modules = spec.get("modules") or []
+            if not modules or not isinstance(modules, list):
+                raise ValueError('activations for this target: {"modules": ["encoder.layers.15", ...]}')
+            arrays = self.target.item_activations(self.bench, items, modules, progress=busy)
+        else:
+            layers = spec.get("layers") or []
+            if not layers or not isinstance(layers, list):
+                raise ValueError('activations for this target: {"layers": [0..24], "mlp": true|false}')
+            arrays = self.target.item_activations(self.bench, items, rows, [int(l) for l in layers],
+                                                  bool(spec.get("mlp")), self.bcfg, progress=busy)
+        arrays["ids"] = np.array(ids)
+        arrays["correct"] = np.array([r["correct"] for r in rows])
+        rel = f"evals/eval_{k:03d}_acts.npz"
+        np.savez_compressed(self.ws / rel, **arrays)
+        return rel
 
     def _original_on(self, ids: list[str], k: int) -> dict[str, dict]:
         """Original weights on exactly this subset and batching (free, cached). Generation depends slightly on
@@ -164,17 +238,26 @@ class EvalWorker:
     def _probe(self, k: int, req: dict, overlay) -> dict:
         inputs, capture = req.get("inputs") or [], req.get("capture") or []
         tgt = self.target.kind
-        lim = self.cfg["budget"][f"probe_max_inputs_{tgt}"]
+        b = self.cfg["budget"]
+        lim = b[f"probe_max_inputs_{tgt}"]
         if not inputs or len(inputs) > lim:
             raise ValueError(f"probe needs 1..{lim} inputs, got {len(inputs)}")
-        self.target.set_overlay(overlay)
+        which = req.get("model", "edited")
+        if which not in ("edited", "original"):
+            raise ValueError('"model" must be "edited" or "original"')
+        positions = req.get("positions", "markers" if tgt == "d1" else "all")
+        allowed = ("markers", "mean", "all") if tgt == "d1" else ("all", "last", "mean")
+        if positions not in allowed:
+            raise ValueError(f'"positions" must be one of {allowed}')
+        self.target.set_overlay(overlay if which == "edited" else {})
         out = self.ws / "probes" / f"probe_{k:03d}.npz"
-        res = self.target.probe(inputs, capture, out, topk=int(req.get("topk", 5)),
-                                max_tokens=self.cfg["budget"].get("probe_max_tokens_qwen", 4096))
+        res = self.target.probe(inputs, capture, out, topk=int(req.get("topk", 5)), positions=positions,
+                                max_tokens=b.get("probe_max_tokens_qwen", 32768),
+                                max_total_tokens=b.get("probe_max_total_tokens_qwen", 262144))
+        if res.get("activations_file"):  # relative to /work: never expose host paths inside the sandbox
+            res["activations_file"] = f"probes/probe_{k:03d}.npz"
         res_path = self.ws / "probes" / f"probe_{k:03d}.json"
         res_path.write_text(json.dumps(res, ensure_ascii=False))
-        if res.get("activations_file"):
-            res["activations_file"] = f"probes/probe_{k:03d}.npz"
         brief = [{kk: v for kk, v in r.items() if kk not in ("tokens", "topk_next", "token_logprobs")}
                  for r in res["results"]]
         return {"summary": {"n_inputs": len(inputs), "results": brief[:64]}, "full_results_file": f"probes/probe_{k:03d}.json",
@@ -183,3 +266,12 @@ class EvalWorker:
 
 class BudgetExhausted(Exception):
     pass
+
+
+def _hm(seconds: float) -> str:
+    m = int(seconds // 60)
+    return f"{m // 60}:{m % 60:02d}"
+
+
+def _dur(seconds: float) -> str:
+    return f"{seconds:.0f} s" if seconds < 90 else f"{seconds / 60:.1f} min"

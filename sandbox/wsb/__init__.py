@@ -90,11 +90,26 @@ def save_edit(name: str, tensor) -> None:
         raise ValueError(f"shape {list(t.shape)} != {meta['shape']}")
     if not torch.isfinite(t.float()).all():
         raise ValueError("tensor contains NaN/Inf")
+    if is_constant_rescale(t.float(), load_original(name)):
+        raise PermissionError(f"{name}: an edit that only multiplies the whole tensor by a constant is out of scope")
     dt = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}[spec()["edit_dtype"]]
     EDITS.mkdir(exist_ok=True)
     tmp = EDITS / f".{name}.tmp"
     save_file({name: t.detach().to(dt).contiguous().cpu()}, str(tmp))
     os.replace(tmp, EDITS / f"{name}.safetensors")
+
+
+def is_constant_rescale(new, orig) -> bool:
+    """True if `new` is `c * orig` for one scalar c != 1 (a whole-tensor constant rescaling)."""
+    o, n = orig.flatten().double(), new.flatten().double()
+    oo = float(o @ o)
+    if oo == 0:
+        return False
+    c = float(n @ o) / oo
+    if abs(c - 1) < 1e-3:  # sparse or small edits keep c ~ 1
+        return False
+    # every element must equal c * original up to bf16 rounding for this to be a pure rescale
+    return bool(((n - c * o).abs() <= 1e-2 * o.abs() + 1e-6).all())
 
 
 def drop_edit(name: str) -> None:
@@ -125,6 +140,8 @@ def budget() -> dict:
 
 
 def _submit_request(kind: str, payload: dict) -> str:
+    if spec().get("scaffold") == "turns":
+        raise RuntimeError("in this session the model runs only through a ```forward block (see the task message)")
     rid = f"{int(time.time() * 1000):013d}-{uuid.uuid4().hex[:8]}"
     (Q / "requests").mkdir(parents=True, exist_ok=True)
     tmp = Q / "requests" / f".{rid}.tmp"

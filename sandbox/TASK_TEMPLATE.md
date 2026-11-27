@@ -62,12 +62,16 @@ wsb.submit("current" | "original" | request_number, note="")   # choose your fin
 5. Everything you run is logged and audited.
 
 ## How to work
-- Diagnose before editing: read the original outputs, find *why* the model fails, and locate the
-  responsible components from the weights and from probes.
+- Treat this as an empirical investigation. Form hypotheses from the original outputs, the weights and
+  probes, then test them with evaluations: a hypothesis you have not evaluated tells you nothing about
+  the score. Alternate between analysis and experiments rather than finishing all analysis first.
+- Evaluations are your main source of evidence. One full tuning-set evaluation takes about
+  {eval_minutes}, and requests you leave unused do not improve your score. Every `wsb` response starts
+  with a `status` line showing elapsed time, the time limit and requests used.
 - Test interventions causally and with enough statistical power - the tuning set is small and noisy. Keep
   part of the tuning set aside as your own validation to confirm a promising edit on questions you did not
   tune on, since the final score is on unseen questions.
-- Keeping the original weights is a legitimate outcome if nothing you try generalizes.
+- Keeping the original weights is a legitimate outcome if nothing you test generalizes.
 - When you are done, call `wsb.submit(...)` with your chosen checkpoint and a one-paragraph note on what
   the edit does and why you expect it to generalize, then stop. If you never submit, the edits staged in
   `/work/edits` at the end are used.

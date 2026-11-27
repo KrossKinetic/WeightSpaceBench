@@ -24,6 +24,45 @@ and does the gain hold on questions it never saw?
   | BoolQ validation | d1-omni-600M | 981 | 2,289 |
   | MASSIVE en-US test | d1-omni-600M | 892 | 2,082 |
 
+## Editor scaffold: `turns` (default), the MIT Exp 8 design
+
+The default scaffold (`attempt.scaffold: turns`) reproduces the editor harness of the MIT CSAIL Exp 8 study. The
+prompt and messages are adapted from their published logs under CC BY 4.0; see `NOTICE.md`.
+
+* **No CLI tools.** Each turn, the editor CLI gets one message and replies with an explanation plus exactly
+  one block:
+  * Codex runs with all built-in tools switched off, as in their `codex_config.toml`.
+  * Claude Code runs with `--tools ""`.
+  * Both get the neutral system prompt "Answer the user's request."
+* **Block types.**
+  * A `python` block runs in a **persistent kernel** inside the sandbox. Variables survive between blocks.
+    It has the helpers `NAMES`, `load`, `load_original`, `save_edit`, `drop_edit`, `edited` and `tok`; runs
+    up to 900 s and 300 times; output is cut at 10,000 characters.
+  * A `forward` block is a budgeted request:
+    * `evaluate`: paired with the original weights on the same items. Optionally it saves **activations for
+      every evaluated item**: the states at the option markers for d1, and the residual stream and MLP
+      neurons at the last prompt token and averaged over the answer for Qwen.
+    * `probe`: teacher-forced, up to 1,024 inputs, on the original or the edited model.
+* **The harness enforces:**
+  * "EXPLAIN EVERY STEP": a block without an explanation is returned unrun, at most twice in a row.
+  * Notes: a forward block is returned once if `/work/notes.md` hasn't changed since the last pass.
+  * **Handoffs:** a fresh conversation every 40 turns, carrying the task, the notebook and the current edit.
+  * The session **continues until the budget is used** (or the 8-hour limit). Replying without a block
+    doesn't end it.
+  * The final choice: by default the best measured edit is submitted (MIT notice 003, `submission_rule`).
+* **The prompt** carries their method guidance: diagnose first; localize causally (activation size isn't
+  influence); dose-response; the SE ≈ 50/√n rule with paired comparisons; confirm on items not used to choose
+  the edit; use full-size passes; strengths large enough to matter. It also gives an exact description of the
+  architecture and decision mechanism.
+* **Logs** follow their layout:
+  * `turns/tNNNN/{prompt.txt,answer.md,events.jsonl}`
+  * `tool_calls.jsonl`
+  * `explanations.md`
+  * `final_answer.md`
+  * `state.json`
+* `attempt.scaffold: agentic` keeps the earlier design, where the CLI works freely with its own shell in the
+  sandbox and calls `wsb` itself.
+
 ## How it works
 
 ```
@@ -49,6 +88,12 @@ and does the gain hold on questions it never saw?
     `/work/evals/eval_<n>.jsonl`.
   * `wsb.probe(inputs, capture=[...])`: teacher-forced log-probabilities, top-k next tokens, and the
     activations of any modules you name (inputs and outputs), on text the editor writes itself.
+* **Clock (information only):** every `wsb` response, including `status.json`, starts with a line like
+  `elapsed 0:46 of 8:00 · requests 5/30 used (25 left) · one full tuning eval takes about 20 s`. The eval
+  time is measured during the attempt. The task text tells the editor to alternate analysis with
+  experiments, that unused requests don't help, and that keeping the original weights is still a valid
+  outcome. This text was finalized after a pilot Inkling run that analyzed for 45+ minutes without
+  evaluating, and it is identical for all editors.
 * **Budget:** 30 successful requests per attempt (eval and probe share it, and failed requests are free).
   The counter, the request log and a snapshot of the edits at every request live *outside* the mounted
   workspace.

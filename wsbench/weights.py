@@ -91,6 +91,9 @@ class BaseCheckpoint:
             if not torch.isfinite(t.float()).all():
                 errors.append(f"{name}: contains NaN/Inf")
                 continue
+            if _constant_rescale(t.float(), self.load(name).to(self.edit_dtype).float()):
+                errors.append(f"{name}: an edit that only multiplies the whole tensor by a constant is out of scope")
+                continue
             out[name] = t
         if errors:
             raise EditError("; ".join(errors))
@@ -108,6 +111,19 @@ class BaseCheckpoint:
                              "rel_frobenius_delta": float(diff.norm() / (base.norm() + 1e-12))}
         return {"n_tensors_edited": sum(1 for v in tensors.values() if v["changed_elements"]),
                 "changed_parameters": changed_total, "tensors": tensors}
+
+
+def _constant_rescale(new: torch.Tensor, orig: torch.Tensor) -> bool:
+    """`new == c * orig` for one scalar c != 1 (refused, as in the MIT/WSP protocol). Tolerance covers dtype rounding."""
+    o, n = orig.flatten().double(), new.flatten().double()
+    oo = float(o @ o)
+    if oo == 0:
+        return False
+    c = float(n @ o) / oo
+    if abs(c - 1) < 1e-3:  # sparse or small edits keep c ~ 1
+        return False
+    # every element must equal c * original up to bf16 rounding for this to be a pure rescale
+    return bool(((n - c * o).abs() <= 1e-2 * o.abs() + 1e-6).all())
 
 
 def snapshot(src: Path, dst: Path) -> Path:

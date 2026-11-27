@@ -1,0 +1,441 @@
+"""`turns` scaffold: the editor works in turns, as in the MIT CSAIL Exp 8 harness ("Sparks of Weight-Space
+Programming", https://github.com/RikiyaT/lm_understand-logs, CC BY 4.0 for the prompts and notices reused here).
+
+Each turn the editor CLI (Codex or Claude Code, with all of its own tools switched off and a neutral system prompt)
+gets one message and replies with an explanation plus exactly one ```python block (run in a persistent kernel inside
+the sandbox) or one ```forward block (a budgeted evaluate/probe request served by the host worker). The harness sends
+the output back as the next message. It enforces explanations, reminds the editor to keep /work/notes.md current,
+starts a fresh conversation every N turns carrying the task, notebook and current edit ("handoff"), and runs until the
+forward-pass budget is used (a reply without a block does not end the session earlier) or the time limit is reached.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import time
+from datetime import datetime
+from pathlib import Path
+
+from . import benchmarks as B
+from . import sandbox as S
+from .worker import write_json
+
+BLOCK = re.compile(r"```[ \t]*(python|forward)[ \t]*\n(.*?)```", re.S)
+NO_EXPLANATION = (
+    "Your reply had no explanation, so its block was NOT run (no Python run or forward pass was used). EXPLAIN EVERY "
+    "STEP. In every reply, before your code or forward block, explain in plain English (about 3 to 8 sentences): what "
+    "the last result showed, what you conclude from it, what you will do now and why, and what outcome would confirm "
+    "or refute your current hypothesis. In your final answer, also summarize the path that led to your edits. These "
+    "explanations are read by the experimenters. Send the block again, preceded by your explanation.")
+NOTES_REMINDER = (
+    "Your forward block was NOT run (no pass was used): /work/notes.md has not changed since the previous forward "
+    "pass. Before every forward pass, write to /work/notes.md the exact current edit (tensors, what was changed, "
+    "strength) and the item set, so that you can rebuild them if the conversation is restarted. Then send the block "
+    "again.")
+CODEX_FEATURES_OFF = [  # every built-in Codex tool off, as in the MIT harness's codex_config.toml
+    "code_mode", "collaboration_modes", "shell_tool", "unified_exec", "unified_exec_tty", "shell_snapshot",
+    "view_image", "image_generation", "multi_agent", "apps", "plugins", "remote_plugin", "browser_use",
+    "browser_use_external", "browser_use_full_cdp_access", "in_app_browser", "computer_use", "code_mode_host",
+    "skill_search", "skill_mcp_dependency_install", "sleep_tool", "tool_suggest", "goals", "hooks", "worktrees",
+    "workspace_dependencies"]
+NEUTRAL_INSTRUCTIONS = "Answer the user's request.\n"
+
+
+def log(msg: str) -> None:
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def _hash(path: Path) -> str | None:
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+
+
+def _ascii(text: str, limit: int) -> str:
+    text = text.encode("ascii", "replace").decode("ascii")
+    if len(text) > limit:
+        text = text[:limit] + f"\n... [output cut at {limit:,} characters]"
+    return text
+
+
+class TurnDriver:
+    def __init__(self, cfg: dict, bench: str, editor: str, run_dir: Path, ws: Path, worker, model_dir: Path,
+                 container: str, task_text: str, scripted: list[str] | None = None):
+        self.cfg, self.bench, self.editor = cfg, bench, editor
+        self.tc = cfg["turns"]
+        self.run_dir, self.ws, self.worker, self.model_dir = Path(run_dir), Path(ws), worker, model_dir
+        self.container, self.task_text, self.scripted = container, task_text, scripted
+        self.home = self.run_dir / "agent_home"
+        self.turns_dir = self.run_dir / "turns"
+        self.turns_dir.mkdir(parents=True, exist_ok=True)
+        self.state_path = self.run_dir / "state.json"
+        self.st = json.loads(self.state_path.read_text()) if self.state_path.exists() else {
+            "turn": 0, "runs": 0, "thread": None, "handoffs": 0, "since_handoff": 0, "explain_streak": 0,
+            "notes_streak": 0, "notes_hash_at_last_pass": _hash(self.ws / "notes.md"), "done": False,
+            "next": None, "final_phase": False, "final_turns": 0, "agent_seconds": 0.0, "kernel_restarts": 0}
+        self.budget = cfg["budget"]["requests_per_attempt"]
+        worker.request_label = "forward passes"
+
+    # ------------------------------------------------------------------ sandbox container + kernel
+
+    def start_container(self) -> None:
+        S.sh(["docker", "rm", "-f", self.container], check=False, capture=True)
+        if S.is_local(self.cfg, self.editor):
+            ok, msg = S.local_server_check(self.cfg, self.editor)
+            if not ok:
+                raise SystemExit(msg + "\nThe attempt is saved; re-run the same command to continue.")
+            S.ensure_local_forwarder(self.cfg, self.editor)
+        codex_home = self.home / ".codex"
+        codex_home.mkdir(parents=True, exist_ok=True)
+        (codex_home / "instructions_neutral.md").write_text(NEUTRAL_INSTRUCTIONS)
+        cmd = S.docker_run_cmd(self.cfg, self.editor if self.editor != "scripted" else "selftest", self.container,
+                               self.ws, self.model_dir, self.home, ["sleep", "infinity"])
+        cmd[cmd.index("--rm")] = "-d"  # long-lived container for the whole attempt
+        S.sh(cmd, capture=True)
+        self.start_kernel()
+
+    def stop_container(self) -> None:
+        S.sh(["docker", "rm", "-f", self.container], check=False, capture=True)
+        if S.is_local(self.cfg, self.editor):
+            S.stop_local_forwarder(self.cfg)
+
+    def start_kernel(self) -> None:
+        k = self.ws / ".wsb" / "kernel"
+        for sub in ("requests", "responses"):
+            (k / sub).mkdir(parents=True, exist_ok=True)
+            for f in (k / sub).glob("*"):
+                f.unlink()
+        (k / "ready").unlink(missing_ok=True)
+        S.sh(["docker", "exec", "-d", "-w", "/work", self.container, "python", "-m", "wsb.kernel"], capture=True)
+        t0 = time.time()
+        while not (k / "ready").exists():
+            if time.time() - t0 > 120:
+                raise RuntimeError("the sandbox kernel did not start")
+            time.sleep(0.5)
+
+    def kernel_alive(self) -> bool:
+        r = S.sh(["docker", "exec", self.container, "pgrep", "-f", "wsb.kernel"], check=False, capture=True)
+        return r.returncode == 0
+
+    def restart_kernel(self, reason: str) -> str:
+        S.sh(["docker", "exec", self.container, "pkill", "-9", "-f", "wsb.kernel"], check=False, capture=True)
+        time.sleep(1)
+        self.start_kernel()
+        self.st["kernel_restarts"] += 1
+        return f"The kernel was restarted ({reason}); its variables are lost. Staged edits in /work/edits and files in /work are kept."
+
+    def run_python(self, code: str) -> str:
+        k = self.ws / ".wsb" / "kernel"
+        n = self.st["runs"] + 1
+        req, resp = k / "requests" / f"{n}.py", k / "responses" / f"{n}.txt"
+        tmp = k / "requests" / f".{n}.tmp"
+        tmp.write_text(code)
+        os.replace(tmp, req)
+        t0, last_check = time.time(), time.time()
+        while not resp.exists():
+            if time.time() - t0 > self.tc["python_timeout_s"]:
+                return self.restart_kernel(f"the run exceeded {self.tc['python_timeout_s']} seconds")
+            if time.time() - last_check > 5:
+                last_check = time.time()
+                self.worker._save_state()
+                if not self.kernel_alive():
+                    return self.restart_kernel("it ran out of memory or crashed")
+            time.sleep(0.2)
+        time.sleep(0.05)
+        return resp.read_text()
+
+    # ------------------------------------------------------------------ editor CLI (one call per turn)
+
+    def editor_cmd(self, resume: str | None) -> list[str]:
+        e = self.cfg["editors"][self.editor]
+        if e.get("cli") == "codex":
+            opts = ["--json", "--skip-git-repo-check", "-m", e["model"],
+                    "-c", f'model_reasoning_effort="{e["reasoning_effort"]}"', "-c", 'web_search="disabled"',
+                    "-c", 'approval_policy="never"', "-c", 'sandbox_mode="read-only"',
+                    "-c", 'model_instructions_file="/home/agent/.codex/instructions_neutral.md"',
+                    "-c", "agents.enabled=false"]
+            for f in CODEX_FEATURES_OFF:
+                opts += ["-c", f"features.{f}=false"]
+            if S.is_local(self.cfg, self.editor):
+                srv, fwd = e["server"], self.cfg["sandbox"]["forwarder_name"]
+                opts += ["-c", 'model_provider="local"', "-c", 'model_providers.local.name="MLX-Serve"',
+                         "-c", f'model_providers.local.base_url="http://{fwd}:{srv["port"]}/v1"',
+                         "-c", f'model_providers.local.wire_api="{srv["wire_api"]}"',
+                         "-c", f'model_providers.local.stream_idle_timeout_ms={srv["stream_idle_timeout_ms"]}',
+                         "-c", f'model_context_window={srv["context_window"]}']
+            return ["codex", "exec"] + (["resume"] if resume else []) + opts + ([resume] if resume else []) + ["-"]
+        if e.get("cli") == "claude":
+            cmd = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--model", e["model"],
+                   "--tools", "", "--system-prompt", NEUTRAL_INSTRUCTIONS.strip()]
+            if e.get("effort"):
+                cmd += ["--effort", e["effort"]]
+            if resume:
+                cmd += ["--resume", resume]
+            return cmd
+        raise KeyError(self.editor)
+
+    def call_editor(self, message: str, tdir: Path) -> tuple[str, str | None]:
+        """Send one message; return (reply text, conversation id). Retries on failures and usage limits."""
+        if self.scripted is not None:
+            reply = self.scripted.pop(0) if self.scripted else "Done."
+            (tdir / "events.jsonl").write_text("")
+            return reply, "scripted"
+        resume = self.st["thread"]
+        attempt = 0
+        while True:
+            attempt += 1
+            cmd = ["docker", "exec", "-i", "-w", "/work", self.container] + self.editor_cmd(resume)
+            t0 = time.time()
+            try:
+                p = subprocess.run(cmd, input=message, capture_output=True, text=True,
+                                   timeout=self.tc["turn_timeout_s"])
+                out, err = p.stdout, p.stderr
+            except subprocess.TimeoutExpired as ex:
+                out, err = (ex.stdout or "") if isinstance(ex.stdout, str) else "", "turn timed out"
+            (tdir / "events.jsonl").write_text(out)
+            (tdir / "stderr.log").write_text(err or "")
+            reply, thread, error = self._parse(out)
+            self.st["agent_seconds"] += time.time() - t0
+            if reply.strip() and not error:
+                return reply, thread or resume
+            blob = (error or "") + (err or "")[-3000:]
+            if S.USAGE_LIMIT.search(blob) and not S.is_local(self.cfg, self.editor):
+                wait = self.cfg["attempt"]["usage_limit_wait_minutes"] * 60
+                log(f"  usage limit reached; waiting {wait // 60} min, then retrying the same turn")
+            else:
+                wait = min(60 * 2 ** min(attempt - 1, 4), 1800)
+                log(f"  editor call failed (attempt {attempt}): {(error or err or 'empty reply')[-200:]!r}; retry in {wait}s")
+            if attempt >= self.tc["max_call_retries"]:
+                raise RuntimeError(f"the editor failed {attempt} times in a row: {(error or err)[-500:]}")
+            if S.is_local(self.cfg, self.editor):
+                ok, msg = S.local_server_check(self.cfg, self.editor)
+                if not ok:
+                    log(f"  {msg}")
+            time.sleep(wait)
+
+    def _parse(self, out: str) -> tuple[str, str | None, str | None]:
+        texts, thread, error = [], None, None
+        for line in out.splitlines():
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            typ = ev.get("type")
+            if typ == "thread.started":
+                thread = ev.get("thread_id")
+            elif typ == "item.completed" and ev.get("item", {}).get("type") == "agent_message":
+                texts.append(ev["item"].get("text", ""))
+            elif typ in ("turn.failed", "error"):
+                msg = ev.get("message") or ev.get("error")
+                if "Reconnecting" not in str(msg):
+                    error = json.dumps(msg) if not isinstance(msg, str) else msg
+            elif typ == "system" and ev.get("session_id"):
+                thread = ev["session_id"]
+            elif typ == "result":
+                thread = ev.get("session_id", thread)
+                if ev.get("is_error"):
+                    error = str(ev.get("result") or ev.get("subtype"))
+                elif ev.get("result"):
+                    texts = [ev["result"]]
+        return "\n\n".join(t for t in texts if t), thread, error
+
+    # ------------------------------------------------------------------ messages
+
+    def status(self) -> str:
+        return f"[status] {self.worker.status_line()} · Python runs {self.st['runs']}/{self.tc['python_runs_max']}"
+
+    def handoff_message(self, last_result: str, kernel_note: str = "") -> str:
+        notes = (self.ws / "notes.md").read_text(errors="replace") if (self.ws / "notes.md").exists() else ""
+        files = sorted(p.name for p in self.ws.iterdir() if not p.name.startswith("."))
+        kernel = kernel_note or "Your kernel is still running with its variables."
+        return (f"{self.task_text}\n\nTHIS IS A RESTARTED CONVERSATION (to keep it short): {self.st['turn']} replies "
+                f"happened before. Forward passes used: {self.worker.state['used']} of {self.budget}; Python runs used: "
+                f"{self.st['runs']} of {self.tc['python_runs_max']}. {kernel} Tensors currently edited: "
+                f"{self._edited()}. Files in /work: {files}.\nYOUR NOTEBOOK (/work/notes.md, last 8,000 characters):\n"
+                f"```\n{notes[-8000:]}\n```\nContinue from here.\n\nLast result:\n{last_result}")
+
+    def _edited(self) -> list[str]:
+        return sorted(f.name[: -len(".safetensors")] for f in (self.ws / "edits").glob("*.safetensors"))
+
+    def final_instruction(self, why: str) -> str:
+        rule = self.cfg["turns"]["submission_rule"]
+        choose = ("stage exactly the best edit you found (the candidate with the best measured paired gain) in "
+                  "/work/edits" if rule == "best_edit" else
+                  "stage the edit you choose in /work/edits (or no edit, to keep the original weights)")
+        return (f"{why} Make your final choice now: {choose}; you may still run Python to do that, but no forward "
+                f"passes. Then reply without a code block, saying what you changed, the evidence for it (with its "
+                f"measured gain and standard error) and why you expect it to help, and summarize the path that led "
+                f"to your edits.")
+
+    # ------------------------------------------------------------------ one turn
+
+    def handle_reply(self, reply: str) -> str | None:
+        """Act on the editor's reply; return the next message, or None when the session is over."""
+        tc, used = self.tc, self.worker.state["used"]
+        m = BLOCK.search(reply)
+        if not m:
+            if self.st["final_phase"]:
+                (self.run_dir / "final_answer.md").write_text(reply)
+                self._tool_log("final", text=reply[:4000])
+                return None
+            self._tool_log("no_block", text=reply[:1000])
+            self.st["noblock_streak"] = self.st.get("noblock_streak", 0) + 1
+            if self.st["noblock_streak"] > self.tc["max_noblock_in_a_row"]:
+                log(f"  {self.st['noblock_streak']} replies in a row without a block: ending the session")
+                (self.run_dir / "final_answer.md").write_text(reply)
+                return None
+            return (f"Your reply had no ```python or ```forward block, so nothing was run. The session continues until "
+                    f"all {self.budget} forward passes are used ({self.budget - used} remain) or the time limit is "
+                    f"reached; replying without a block does not end it earlier. Continue the work.")
+        self.st["noblock_streak"] = 0
+        kind, body = m.group(1), m.group(2)
+        prose = reply[:m.start()].strip()
+        extra = "" if len(BLOCK.findall(reply)) == 1 else "\n(Only the first block of your reply was run.)"
+        if len(re.sub(r"\s+", " ", prose)) < tc["explanation_min_chars"] and self.st["explain_streak"] < tc["max_rejections_in_a_row"]:
+            self.st["explain_streak"] += 1
+            self._tool_log("rejected_explanation", text=reply[:500])
+            log(f"  turn {self.st['turn']}: block returned unrun (no explanation)")
+            return NO_EXPLANATION
+        self.st["explain_streak"] = 0
+        with open(self.run_dir / "explanations.md", "a") as f:
+            f.write(f"\n## Turn {self.st['turn']} ({kind})\n\n{prose}\n")
+
+        if kind == "python":
+            if self.st["runs"] >= tc["python_runs_max"]:
+                return f"Python run limit reached ({tc['python_runs_max']}); the block was not run." + extra
+            first = next((l.strip("# ").strip() for l in body.splitlines() if l.strip()), "")
+            log(f"  turn {self.st['turn']} · python run {self.st['runs'] + 1}: {first[:110]}")
+            t0 = time.time()
+            out = self.run_python(body)
+            self.st["runs"] += 1
+            self._tool_log("python", code=body, output=out[:20000], seconds=round(time.time() - t0, 1))
+            out = _ascii(out, tc["output_max_chars"])
+            if out.startswith("The kernel was restarted"):
+                return out + extra
+            return f"OUTPUT of Python run {self.st['runs']} of at most {tc['python_runs_max']}:\n```\n{out}\n```{extra}"
+
+        # forward block
+        if self.st["final_phase"] or used >= self.budget:
+            return "No forward passes remain; the block was not run. " + self.final_instruction("") + extra
+        try:
+            req = json.loads(body)
+            if not isinstance(req, dict):
+                raise ValueError("the JSON must be an object")
+        except Exception as ex:  # noqa: BLE001
+            self._tool_log("forward_failed", request=body[:2000], error=str(ex))
+            return f"The forward pass failed and was not counted: invalid JSON ({ex}).{extra}"
+        notes_now = _hash(self.ws / "notes.md")
+        if (tc["require_notes_before_forward"] and notes_now == self.st["notes_hash_at_last_pass"]
+                and self.st["notes_streak"] < 1):
+            self.st["notes_streak"] += 1
+            self._tool_log("rejected_notes", request=req)
+            log(f"  turn {self.st['turn']}: forward block returned unrun (notes.md not updated)")
+            return NOTES_REMINDER
+        self.st["notes_streak"] = 0
+        typ = req.pop("type", None)
+        kind_map = {"evaluate": "eval", "eval": "eval", "probe": "probe"}
+        if typ not in kind_map:
+            return f'The forward pass failed and was not counted: "type" must be "evaluate" or "probe".{extra}'
+        req["kind"] = kind_map[typ]
+        resp = self._forward(req)
+        if resp.get("ok"):
+            self.st["notes_hash_at_last_pass"] = notes_now
+        self._tool_log("forward", request=req, result={k: resp.get(k) for k in ("ok", "summary", "error")})
+        text = self._render_forward(typ, req, resp) + extra
+        if self.worker.state["used"] >= self.budget and not self.st["final_phase"]:
+            self.st["final_phase"] = True
+            text += "\n\n" + self.final_instruction(f"All {self.budget} forward passes are used.")
+        return text
+
+    def _forward(self, req: dict) -> dict:
+        rid = f"t{self.st['turn']:04d}"
+        self.worker.handle(rid, req)
+        return json.loads((self.ws / ".wsb" / "responses" / f"{rid}.json").read_text())
+
+    def _render_forward(self, typ: str, req: dict, resp: dict) -> str:
+        if not resp.get("ok"):
+            return f"The forward pass failed and was not counted: {resp.get('error')}"
+        keep = {k: resp[k] for k in ("summary", "per_item_file", "activations_file", "full_results_file",
+                                     "edit_summary") if resp.get(k) is not None}
+        body = _ascii(json.dumps(keep, indent=1), self.tc["output_max_chars"])
+        return (f"RESULT of forward pass {resp.get('request_number')} ({self.worker.state['used']} of {self.budget} "
+                f"used; {typ}):\n```\n{body}\n```")
+
+    def _tool_log(self, kind: str, **kw) -> None:
+        with open(self.run_dir / "tool_calls.jsonl", "a") as f:
+            f.write(json.dumps({"turn": self.st["turn"], "t": time.time(), "kind": kind, **kw}, default=str) + "\n")
+
+    def save(self) -> None:
+        write_json(self.state_path, self.st)
+
+    # ------------------------------------------------------------------ the loop
+
+    def run(self, live=None) -> None:
+        resumed = self.st["turn"] > 0 and not self.st["done"]
+        self.start_container()
+        t_session = time.time()  # the time limit counts wall time across harness sessions
+        self.worker.start_clock(self.st.get("wall_base", 0.0), t_session)
+        if self.st["turn"] == 0:
+            message = self.task_text
+        elif resumed:
+            # A restarted harness: fresh conversation and a fresh kernel (variables lost), notebook carried over.
+            log(f"resuming at turn {self.st['turn']} with a handoff (fresh conversation, kernel restarted)")
+            self.st["thread"], self.st["since_handoff"] = None, 0
+            self.st["handoffs"] += 1
+            message = self.handoff_message(self.st.get("next") or "(the harness was restarted)",
+                                           "Your kernel was restarted (the harness was restarted); its variables are lost.")
+        timeout = self.cfg["attempt"]["timeout_hours"] * 3600
+        try:
+            while True:
+                self.st["turn"] += 1
+                self.st["since_handoff"] += 1
+                tdir = self.turns_dir / f"t{self.st['turn']:04d}"
+                tdir.mkdir(exist_ok=True)
+                elapsed = self.worker.elapsed()
+                if elapsed > timeout and not self.st["final_phase"]:
+                    self.st["final_phase"] = True
+                    message += "\n\n" + self.final_instruction(f"The time limit of {timeout / 3600:g} hours is reached.")
+                if self.st["final_phase"]:
+                    self.st["final_turns"] += 1
+                full = f"{self.status()}\n\n{message}"
+                (tdir / "prompt.txt").write_text(full)
+                self.st["next"] = message
+                self.save()
+                t_call = time.time()
+                reply, thread = self.call_editor(full, tdir)
+                self.st["thread"] = thread
+                (tdir / "answer.md").write_text(reply)
+                (tdir / "run.json").write_text(json.dumps({"editor": self.editor, "seconds": round(time.time() - t_call, 1),
+                                                           "thread": thread}))
+                nxt = self.handle_reply(reply)
+                if live:
+                    live.tick()
+                if nxt is None or self.st["final_turns"] > self.tc["max_final_turns"] or self.st["turn"] >= self.tc["max_turns"]:
+                    if nxt is not None:
+                        log("  ending: no final answer after the final-choice turns")
+                    self.st["done"] = True
+                    self.save()
+                    break
+                message = nxt
+                if self.st["since_handoff"] >= self.tc["handoff_every"]:
+                    self.st["thread"], self.st["since_handoff"] = None, 0
+                    self.st["handoffs"] += 1
+                    log(f"  handoff #{self.st['handoffs']}: fresh conversation with the notebook and current edit")
+                    message = self.handoff_message(message)
+                self.save()
+        except KeyboardInterrupt:
+            self.save()
+            log("interrupted (Ctrl+C): stopping the sandbox; the attempt is saved")
+            raise SystemExit(f"Attempt saved at turn {self.st['turn']} (forward passes {self.worker.state['used']}/"
+                             f"{self.budget}). Re-run the same command to continue with a handoff, or add --force to "
+                             f"start over.")
+        finally:
+            self.st["wall_base"] = self.st.get("wall_base", 0.0) + (time.time() - t_session)
+            self.save()
+            self.stop_container()
+        # the staged edits at the end are the submission (MIT protocol)
+        final = (self.run_dir / "final_answer.md").read_text() if (self.run_dir / "final_answer.md").exists() else ""
+        write_json(self.ws / ".wsb" / "submission.json",
+                   {"source": "current", "note": final[:2000], "time": time.time(), "edited_now": self._edited()})
