@@ -35,7 +35,26 @@ def namespace() -> dict:
     }
 
 
+PROTECTED = ("NAMES", "load", "load_original", "save_edit", "drop_edit", "edited", "tok", "wsb")
+
+
 def run_cell(code: str, ns: dict) -> str:
+    out = _run(code, ns)
+    # The predefined helpers are reserved: if a cell rebinds or deletes one, restore it and say so, so that one
+    # careless assignment (e.g. `NAMES = [...]`) cannot silently break the tools for the rest of the session.
+    clobbered = [k for k in PROTECTED if ns.get(k) is not _RESERVED[k]]
+    for k in clobbered:
+        ns[k] = _RESERVED[k]
+    if clobbered:
+        out += (f"\n[kernel] {', '.join(clobbered)} {'is a' if len(clobbered) == 1 else 'are'} reserved predefined "
+                f"name{'' if len(clobbered) == 1 else 's'}; the original was restored. Use a different variable name.\n")
+    return out
+
+
+_RESERVED: dict = {}
+
+
+def _run(code: str, ns: dict) -> str:
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
         try:
@@ -50,11 +69,10 @@ def run_cell(code: str, ns: dict) -> str:
                     print(repr(value))
         except SystemExit:
             print("(SystemExit ignored: the kernel keeps running)")
-        except BaseException:  # noqa: BLE001 - show the editor its own traceback
-            tb = traceback.format_exc().splitlines()
-            # drop the kernel's own frames
-            tb = [tb[0]] + [l for l in tb[1:] if "wsb/kernel.py" not in l]
-            print("\n".join(tb))
+        except BaseException as ex:  # noqa: BLE001 - show the editor its own traceback, without the kernel's frames
+            frames = [f for f in traceback.extract_tb(ex.__traceback__) if f.filename != __file__]
+            print("Traceback (most recent call last):\n" + "".join(traceback.format_list(frames))
+                  + "".join(traceback.format_exception_only(type(ex), ex)), end="")
     return buf.getvalue()
 
 
@@ -62,6 +80,7 @@ def main() -> None:
     REQ.mkdir(parents=True, exist_ok=True)
     RESP.mkdir(parents=True, exist_ok=True)
     ns = namespace()
+    _RESERVED.update({k: ns[k] for k in PROTECTED})
     (K / "ready").write_text(str(os.getpid()))
     while True:
         cells = sorted(REQ.glob("*.py"), key=lambda p: int(p.stem))
