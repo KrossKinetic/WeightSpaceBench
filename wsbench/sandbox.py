@@ -46,7 +46,49 @@ def build(cfg: dict) -> None:
     (SANDBOX / "proxy" / "filter").write_text("".join(f"^{re.escape(h)}$\n" for h in hosts))
     sh(["docker", "build", "-t", sb["image"], str(SANDBOX)])
     sh(["docker", "build", "-t", sb["proxy_image"], str(SANDBOX / "proxy")])
+    sh(["docker", "build", "-t", sb["forwarder_image"], str(SANDBOX / "forwarder")])
     ensure_network(cfg)
+
+
+def is_local(cfg: dict, editor: str) -> bool:
+    """Editors whose model is served on this Mac (e.g. Inkling via MLX-Serve)."""
+    return "server" in cfg["editors"].get(editor, {})
+
+
+def ensure_local_forwarder(cfg: dict, editor: str) -> None:
+    """Internal network + a socat forwarder to the host's model-server port. Started only for local-editor
+    runs, so Claude/GPT sandboxes can never reach the local models."""
+    sb, srv = cfg["sandbox"], cfg["editors"][editor]["server"]
+    if sh(["docker", "network", "inspect", sb["local_network"]], check=False, capture=True).returncode != 0:
+        sh(["docker", "network", "create", "--internal", sb["local_network"]])
+    sh(["docker", "rm", "-f", sb["forwarder_name"]], check=False, capture=True)
+    port = srv["port"]
+    sh(["docker", "run", "-d", "--name", sb["forwarder_name"], "--network", "bridge", sb["forwarder_image"],
+        f"TCP-LISTEN:{port},fork,reuseaddr", f"TCP:host.docker.internal:{port}"])
+    sh(["docker", "network", "connect", sb["local_network"], sb["forwarder_name"]])
+
+
+def stop_local_forwarder(cfg: dict) -> None:
+    sh(["docker", "rm", "-f", cfg["sandbox"]["forwarder_name"]], check=False, capture=True)
+
+
+def local_server_check(cfg: dict, editor: str) -> tuple[bool, str]:
+    """Is the host's model server up and serving the configured model? (Lists models; generates nothing.)"""
+    import urllib.request
+
+    e = cfg["editors"][editor]
+    url = e["server"]["host_url"].rstrip("/") + "/v1/models"
+    try:
+        with urllib.request.urlopen(url, timeout=5) as r:
+            data = json.loads(r.read())
+    except Exception as ex:  # noqa: BLE001
+        return False, (f"cannot reach {url} ({type(ex).__name__}: {ex}). Start the server in MLX-Serve "
+                       f"with {e['model']} selected.")
+    ids = [m.get("id") for m in data.get("data", [])]
+    if e["model"] not in ids:
+        return False, (f"MLX-Serve is up but does not list {e['model']!r}; it serves {ids}. Select the model in "
+                       f"MLX-Serve or set editors.{editor}.model to one of these ids.")
+    return True, f"MLX-Serve is serving {e['model']}"
 
 
 def ensure_network(cfg: dict) -> None:
@@ -82,17 +124,25 @@ def resume_prompt(remaining: int) -> str:
 
 def editor_cmd(cfg: dict, editor: str, prompt: str, session_id: str | None) -> list[str]:
     e = cfg["editors"][editor]
-    if editor == "codex":
+    if e.get("cli") == "codex":
         base = ["codex", "exec"]
         opts = ["--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox",
                 "-m", e["model"], "-c", f'model_reasoning_effort="{e["reasoning_effort"]}"',
                 "-c", 'web_search="disabled"']
         if e.get("disable_subagents"):
             opts += ["--disable", "multi_agent"]
+        if is_local(cfg, editor):  # same Codex agent loop, model served by MLX-Serve through the forwarder
+            srv, fwd = e["server"], cfg["sandbox"]["forwarder_name"]
+            opts += ["-c", 'model_provider="local"',
+                     "-c", 'model_providers.local.name="MLX-Serve"',
+                     "-c", f'model_providers.local.base_url="http://{fwd}:{srv["port"]}/v1"',
+                     "-c", f'model_providers.local.wire_api="{srv["wire_api"]}"',
+                     "-c", f'model_providers.local.stream_idle_timeout_ms={srv["stream_idle_timeout_ms"]}',
+                     "-c", f'model_context_window={srv["context_window"]}']
         if session_id:
             return base + ["resume"] + opts + [session_id, prompt]
         return base + opts + ["-C", "/work", prompt]
-    if editor == "claude":
+    if e.get("cli") == "claude":
         # Explicit allowlist: local shell + file tools only. Excludes web search/fetch, subagents, and tools
         # that reach outside the sandbox (RemoteTrigger, Workflow, SendMessage, cron/scheduling, worktrees).
         tools = list(e.get("tools", ["Bash", "Read", "Edit", "Write", "NotebookEdit", "Monitor", "TaskStop"]))
@@ -115,15 +165,23 @@ def docker_run_cmd(cfg: dict, editor: str, name: str, workspace: Path, model_dir
                    inner: list[str]) -> list[str]:
     sb = cfg["sandbox"]
     proxy = f"http://{sb['proxy_name']}:8888"
-    cmd = ["docker", "run", "--rm", "--name", name, "--network", sb["network"],
+    local = is_local(cfg, editor)
+    # Cloud editors: internal network + allowlist proxy. Local editors: their own internal network whose only
+    # endpoint is the model-server forwarder - no proxy, no internet.
+    net = ["--network", sb["local_network"]] if local else [
+        "--network", sb["network"],
+        "-e", f"HTTPS_PROXY={proxy}", "-e", f"HTTP_PROXY={proxy}", "-e", f"https_proxy={proxy}",
+        "-e", f"http_proxy={proxy}", "-e", "NO_PROXY=localhost,127.0.0.1"]
+    cmd = ["docker", "run", "--rm", "--name", name, *net,
            "--memory", sb["memory"], "--cpus", str(sb["cpus"]),
-           "-e", f"HTTPS_PROXY={proxy}", "-e", f"HTTP_PROXY={proxy}", "-e", f"https_proxy={proxy}",
-           "-e", f"http_proxy={proxy}", "-e", "NO_PROXY=localhost,127.0.0.1",
            "-e", "WSB_MODEL=/model", "-e", "HOME=/home/agent",
            "-v", f"{workspace}:/work", "-v", f"{model_dir}:/model:ro",
            "-v", f"{SANDBOX / 'wsb'}:/opt/wsb/wsb:ro", "-v", f"{SANDBOX / 'selftest_agent.py'}:/opt/wsb/selftest_agent.py:ro",
            "-v", f"{home}:/home/agent"]
-    if editor == "codex":
+    if local:
+        (home / ".codex").mkdir(parents=True, exist_ok=True)
+        cmd += ["-e", "CODEX_HOME=/home/agent/.codex"]  # no OpenAI credentials are mounted
+    elif editor == "codex":
         auth = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "auth.json"
         if not auth.exists():
             raise RuntimeError(f"{auth} not found - run `codex login` (ChatGPT account) on the host first")
@@ -147,7 +205,7 @@ def session_id_from_transcript(editor: str, path: Path) -> str | None:
             ev = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if editor == "codex" and ev.get("type") == "thread.started":
+        if ev.get("type") == "thread.started":  # Codex CLI (GPT and local editors)
             return ev.get("thread_id")
         if editor == "claude" and ev.get("session_id"):
             return ev["session_id"]

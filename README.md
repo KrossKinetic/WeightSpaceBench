@@ -6,8 +6,14 @@ and does the gain hold on questions it never saw?
 * **Targets (run locally, never in the cloud):** Qwen3.5-0.8B via MLX on Apple Silicon; d1-omni-600M via
   PyTorch on MPS (fp16, per its model card).
 * **Benchmarks:** GSM8K and IFEval (Qwen, greedy decoding); BoolQ and MASSIVE-en intent (d1-omni, argmax).
-* **Editors:** GPT-6.2 Sol through the **Codex CLI** and Claude Opus 5.5 through the **Claude Code CLI**,
-  both on their subscription logins (ChatGPT Plus and Claude Pro do not include API access, and none is needed).
+* **Editors:**
+  * `codex`: GPT-6.2 Sol through the **Codex CLI**.
+  * `claude`: Claude Opus 5.5 through the **Claude Code CLI**.
+  * `inkling`: **Inkling 2 Mini** (8-bit MLX), served on this Mac by the **MLX-Serve** app and driven by the
+    same Codex CLI agent loop as GPT, so only the model differs.
+
+  The two cloud editors use subscription logins. ChatGPT Plus and Claude Pro don't include API access, and
+  none is needed.
 * **Splits:** 30% tuning (the editor sees and evaluates on these) / 70% held-out (only the harness ever
   scores these), fixed seed 354:
 
@@ -100,6 +106,33 @@ Editor logins (subscriptions, not API keys):
 * **Claude Code:** run `claude setup-token` on the host and put the token it prints in a git-ignored
   `.env` file in the project root as `CLAUDE_CODE_OAUTH_TOKEN=...` (or export it).
 
+### Local editor: Inkling 2 Mini via MLX-Serve
+
+1. In MLX-Serve, select `ddalcu/Inkling-2-Mini-MLX-8bit` and press **Start Server**. The harness expects
+   port 11234 on host `0.0.0.0`, which are your current MLX-Serve settings.
+2. Recommended: raise MLX-Serve's **request timeout** (currently 300 s). A long thinking turn at `xhigh`
+   on local hardware can exceed 5 minutes, and the server would cut it off.
+3. Run `.venv/bin/wsbench preflight --editor inkling`. It checks that MLX-Serve lists the model, that the
+   sandbox can reach it through the forwarder, and that the sandbox has no internet. It generates nothing.
+
+How it is isolated:
+* Inkling sandboxes run on their own internal Docker network, `wsbench-local`. The only thing reachable
+  there is `wsbench-mlxserve`, a socat forwarder to host port 11234. There is no internet and no proxy, and
+  no OpenAI credentials are mounted.
+* The forwarder runs only while an Inkling attempt is running. Claude and GPT sandboxes are never on that
+  network, so they can't call local models.
+* The activity log flags any command that touches the forwarder, port 11234 or `/v1/...` endpoints
+  directly. For example, an editor trying to call a different model on MLX-Serve would be flagged.
+
+Things to keep in mind when comparing results:
+* Inkling and the target model share the Mac's GPU. Evals run slower while Inkling is generating, but the
+  scores aren't affected, since target decoding is deterministic.
+* MLX-Serve forces thinking on and temperature 1 for Inkling (its own generation settings).
+* Codex has no built-in metadata for this model, so it uses its generic defaults. It prints a warning about
+  this, which is expected.
+* The reasoning effort (`xhigh`) is MLX-Serve's default for the model. Override it with `--effort`.
+* The time limit and budget are the same as for the cloud editors: 8 h and 30 requests.
+
 Check the pipeline without spending any LLM usage (a scripted editor exercises every tool):
 
 ```bash
@@ -119,7 +152,9 @@ mix. Model and effort are also recorded in every `result.json` and in the report
 .venv/bin/wsbench editors                                           # show model/effort/command per editor
 .venv/bin/wsbench run --bench boolq --editor claude --attempt 1     # one attempt (config defaults)
 .venv/bin/wsbench run --bench boolq --editor claude --effort high --attempt 1   # same, at a different effort
-.venv/bin/wsbench grid                                               # all 4 benchmarks x 2 editors x 2 attempts
+.venv/bin/wsbench run --bench boolq --editor inkling --attempt 1    # local editor (start MLX-Serve first)
+.venv/bin/wsbench preflight                                          # readiness check for all editors
+.venv/bin/wsbench grid                                               # all 4 benchmarks x 3 editors x 2 attempts
 .venv/bin/wsbench report                                             # results/results.md + results.csv
 ```
 
@@ -132,6 +167,35 @@ Each attempt directory `runs/<bench>/<editor>/attempt<k>/` holds:
 * `workspace/`: what the editor saw, including its `NOTES.md`.
 
 The main result is **held-out accuracy before vs after the edit**.
+
+### Reviewing what an editor did: `ACTIVITY.md`
+
+Each attempt gets an `ACTIVITY.md`. It's rebuilt after every launch and at the end, and you can regenerate
+it any time with `wsbench activity` (all runs) or `wsbench activity runs/<bench>/<editor>/attempt<k>`. It
+contains:
+
+* **Summary:** model, effort, launches, agent hours, counts of commands, file writes, evals and probes, the
+  submission and the held-out result.
+* **⚠ Policy flags:** every hit, with timestamp, rule and the offending snippet. The rules:
+  * `web_tool`: web search or fetch
+  * `network`: curl, wget, pip, git clone, HF downloads, sockets
+  * `proxy_or_env_probe`: proxy variables, credential files, tokens, `os.environ`
+  * `model_runtime`: importing transformers or mlx
+  * `gradients`: `.backward`, autograd, `torch.optim`
+  * `harness_tamper`: writing to or deleting `.wsb/` state
+  * `forward_pass`: a broad "review" flag for code that looks like a hand-written forward pass
+
+  The checks run on what the editor *did*: commands it ran, code it wrote, tools it called, and `.py` files
+  left in its workspace. They don't run on tool output or on its prose, so reading `TASK.md` (which
+  mentions curl) doesn't trigger them.
+* **Milestones:** launches and resumes, every eval and probe with its paired result, rejected requests,
+  the submission, exits and errors.
+* **Full timeline:** every shell command with its exit code, every file write, edit and read, the
+  editor's own messages, and every tool call, in time order.
+
+`activity.jsonl` holds the same events in machine-readable form. Flag counts also go into `result.json`
+and the report's flags column. The raw `transcript_*.jsonl` files and their `.times` sidecars (when each
+event arrived) remain the ground truth.
 
 Practical notes:
 * Attempts on the same target run one after another, since one process owns the model. A full Qwen

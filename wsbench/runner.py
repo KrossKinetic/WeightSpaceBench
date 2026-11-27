@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -203,15 +204,20 @@ def _numel(shape):
 # --------------------------------------------------------------------------- attempt
 
 
-EFFORT_LEVELS = {"claude": ["low", "medium", "high", "xhigh", "max"],
-                 "codex": ["low", "medium", "high", "xhigh", "max"]}  # codex "ultra" auto-delegates to subagents
+EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"]  # codex "ultra" auto-delegates to subagents: excluded
+
+
+def _effort_key(cfg, editor) -> str:
+    return "reasoning_effort" if cfg["editors"].get(editor, {}).get("cli") == "codex" else "effort"
 
 
 def editor_settings(cfg, editor) -> dict:
     """The exact model + effort an editor runs with (config, possibly overridden on the command line)."""
     e = cfg["editors"].get(editor, {})
-    effort = e.get("reasoning_effort") if editor == "codex" else e.get("effort")
-    return {"cli": editor, "model": e.get("model"), "effort": effort}
+    s = {"cli": e.get("cli", editor), "model": e.get("model"), "effort": e.get(_effort_key(cfg, editor))}
+    if "server" in e:
+        s["served_by"] = e["server"]["host_url"]
+    return s
 
 
 def editor_label(cfg, editor) -> str:
@@ -219,7 +225,7 @@ def editor_label(cfg, editor) -> str:
     if editor == "selftest":
         return "selftest"
     s = editor_settings(cfg, editor)
-    return f"{editor}_{s['model']}_{s['effort']}"
+    return re.sub(r"[^A-Za-z0-9_.-]", "-", f"{editor}_{s['model']}_{s['effort']}")
 
 
 def set_editor_overrides(cfg, editor, model: str | None, effort: str | None) -> None:
@@ -227,9 +233,19 @@ def set_editor_overrides(cfg, editor, model: str | None, effort: str | None) -> 
     if model:
         e["model"] = model
     if effort:
-        if effort not in EFFORT_LEVELS[editor]:
-            raise SystemExit(f"--effort for {editor} must be one of {EFFORT_LEVELS[editor]}")
-        e["reasoning_effort" if editor == "codex" else "effort"] = effort
+        if effort not in EFFORT_LEVELS:
+            raise SystemExit(f"--effort for {editor} must be one of {EFFORT_LEVELS}")
+        e[_effort_key(cfg, editor)] = effort
+
+
+def _tee_with_times(stream, transcript: Path) -> None:
+    times = transcript.with_suffix(".times")
+    with open(transcript, "wb") as out, open(times, "w") as tf:
+        for line in iter(stream.readline, b""):
+            out.write(line)
+            out.flush()
+            tf.write(f"{time.time():.3f}\n")
+            tf.flush()
 
 
 def run_dir_for(cfg, bench, editor, attempt) -> Path:
@@ -286,13 +302,23 @@ def run_attempt(cfg, bench: str, editor: str, attempt: int, model=None, force=Fa
                    "PYTHONPATH": str(S.SANDBOX)}
             cmd = [sys.executable, str(S.SANDBOX / "selftest_agent.py")]
         else:
+            if S.is_local(cfg, editor):
+                ok, msg = S.local_server_check(cfg, editor)
+                if not ok:
+                    write_json(st_path, st)
+                    raise SystemExit(f"{msg}\nThe attempt is saved; re-run the same command to continue.")
+                S.ensure_local_forwarder(cfg, editor)
             subprocess.run(["docker", "rm", "-f", container], capture_output=True)
             cmd = S.docker_run_cmd(cfg, editor, container, ws, model_dir, home, inner)
             env = None
         log(f"launch #{st['launches']}: {' '.join(inner[:3])} ...")
         t_launch = time.time()
-        with open(transcript, "w") as out, open(run_dir / "agent_stderr.log", "a") as err:
-            proc = subprocess.Popen(cmd, stdout=out, stderr=err, env=env)
+        with open(run_dir / "agent_stderr.log", "a") as err:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, env=env)
+            # Copy the raw event stream to the transcript and record when each line arrived (the CLIs' JSON
+            # events carry no timestamps); ACTIVITY.md uses the sidecar to build a timeline.
+            tee = threading.Thread(target=_tee_with_times, args=(proc.stdout, transcript), daemon=True)
+            tee.start()
             killed = False
             while proc.poll() is None:
                 worker.poll_once()
@@ -304,13 +330,20 @@ def run_attempt(cfg, bench: str, editor: str, attempt: int, model=None, force=Fa
                     killed = True
                     break
                 time.sleep(0.5)
+        tee.join(timeout=30)
+        if S.is_local(cfg, editor) and not host_mode:
+            S.stop_local_forwarder(cfg)
         worker.poll_once()
         st["agent_seconds"] += time.time() - t_launch
+        st.setdefault("launch_log", []).append({"launch": st["launches"], "start": t_launch, "end": time.time(),
+                                                "exit_code": proc.returncode, "killed_for_timeout": killed,
+                                                "prompt": prompt})
         st["launches"] += 1
         new_sid = S.session_id_from_transcript(editor, transcript)
         if new_sid and (not st["sessions"] or st["sessions"][-1] != new_sid):
             st["sessions"].append(new_sid)
         write_json(st_path, st)
+        _build_activity(run_dir)
         submitted = (ws / ".wsb" / "submission.json").exists()
         exhausted = worker.state["used"] >= worker.limit
         log(f"agent exited (code {proc.returncode}); submitted={submitted} budget_used={worker.state['used']}")
@@ -318,7 +351,7 @@ def run_attempt(cfg, bench: str, editor: str, attempt: int, model=None, force=Fa
             break
         if exhausted and st["launches"] > 1:
             break
-        if S.hit_usage_limit(transcript):
+        if S.hit_usage_limit(transcript) and not S.is_local(cfg, editor):
             wait = cfg["attempt"]["usage_limit_wait_minutes"] * 60
             log(f"usage limit detected; waiting {wait // 60} min before resuming")
             time.sleep(wait)
@@ -385,9 +418,26 @@ def finalize(cfg, bench, editor, attempt, model, base_ckpt, sp, run_dir, ws, wor
         "finished": datetime.now(timezone.utc).isoformat(),
     }
     write_json(run_dir / "result.json", res)
+    md = _build_activity(run_dir)
+    af = run_dir / "activity_flags.json"
+    if af.exists():
+        res["activity_flags"] = json.loads(af.read_text())
+        write_json(run_dir / "result.json", res)
     log(f"RESULT {bench}/{editor}/{attempt}: tuning {res['baseline']['tuning']:.4f} -> {res['edited']['tuning']:.4f}, "
         f"held-out {res['baseline']['heldout']:.4f} -> {res['edited']['heldout']:.4f}")
+    if md:
+        log(f"activity log: {md} ({res.get('activity_flags', {}).get('high', 0)} high-severity flags)")
     return res
+
+
+def _build_activity(run_dir: Path):
+    from . import activity
+
+    try:
+        return activity.build(run_dir)
+    except Exception as e:  # noqa: BLE001 - the log must never break a run
+        log(f"could not build ACTIVITY.md: {type(e).__name__}: {e}")
+        return None
 
 
 # --------------------------------------------------------------------------- audit
@@ -445,7 +495,7 @@ def report(cfg) -> str:
                      f"{r['baseline']['tuning']:.4f} | {r['edited']['tuning']:.4f} | {r['baseline']['heldout']:.4f} | "
                      f"{r['edited']['heldout']:.4f} | {r['delta']['heldout']:+.4f} ({ph.get('paired_se', 0):.4f}) | "
                      f"{r['requests_used']}/{r['budget']} | {r['edit_stats']['changed_parameters']:,} | "
-                     f"{'; '.join(r['flags'] + list(r['audit']['pattern_hits']))} |")
+                     f"{'; '.join(r['flags'] + [f'{k}×{v}' for k, v in r.get('activity_flags', {}).get('counts', {}).items()])} |")
     for bench in B.BENCHMARKS:
         sf = p(cfg, "data") / "cache" / f"baseline_{bench}_summary.json"
         if sf.exists():

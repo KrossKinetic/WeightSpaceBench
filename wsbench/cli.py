@@ -18,6 +18,8 @@ import sys
 from . import benchmarks as B
 from .config import load_config
 
+EDITORS = ["claude", "codex", "inkling"]
+
 
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(prog="wsbench")
@@ -33,18 +35,22 @@ def main(argv=None) -> None:
     s.add_argument("--host", action="store_true", help="run the scripted editor on the host instead of in Docker")
     r = sub.add_parser("run")
     r.add_argument("--bench", required=True, choices=B.BENCHMARKS)
-    r.add_argument("--editor", required=True, choices=["codex", "claude"])
+    r.add_argument("--editor", required=True, choices=EDITORS)
     r.add_argument("--attempt", type=int, default=1)
     r.add_argument("--model", help="override the editor's model (default: configs/default.yaml)")
     r.add_argument("--effort", help="override reasoning effort: low|medium|high|xhigh|max")
     r.add_argument("--force", action="store_true")
     g = sub.add_parser("grid")
     g.add_argument("--bench", nargs="*", default=B.BENCHMARKS)
-    g.add_argument("--editor", nargs="*", default=["codex", "claude"])
-    for ed in ("claude", "codex"):
+    g.add_argument("--editor", nargs="*", default=EDITORS, choices=EDITORS)
+    for ed in EDITORS:
         g.add_argument(f"--{ed}-model")
         g.add_argument(f"--{ed}-effort")
     sub.add_parser("editors", help="show the exact model, effort and CLI command each editor runs")
+    pf = sub.add_parser("preflight", help="check Docker, logins and the local model server (generates nothing)")
+    pf.add_argument("--editor", nargs="*", default=EDITORS, choices=EDITORS)
+    act = sub.add_parser("activity", help="(re)build ACTIVITY.md for run directories (default: all runs)")
+    act.add_argument("run_dirs", nargs="*")
     sub.add_parser("report")
     a = ap.parse_args(argv)
     cfg = load_config(a.config)
@@ -54,17 +60,22 @@ def main(argv=None) -> None:
     if a.cmd == "run":
         R.set_editor_overrides(cfg, a.editor, a.model, a.effort)
     if a.cmd == "grid":
-        for ed in ("claude", "codex"):
+        for ed in EDITORS:
             R.set_editor_overrides(cfg, ed, getattr(a, f"{ed}_model"), getattr(a, f"{ed}_effort"))
     if a.cmd in ("run", "grid", "editors"):
-        for ed in ([a.editor] if a.cmd == "run" else a.editor if a.cmd == "grid" else ["claude", "codex"]):
+        for ed in ([a.editor] if a.cmd == "run" else a.editor if a.cmd == "grid" else EDITORS):
             s = R.editor_settings(cfg, ed)
-            print(f"editor {ed}: model={s['model']} effort={s['effort']} -> runs/<bench>/{R.editor_label(cfg, ed)}/")
+            served = f" served by {s['served_by']}" if s.get("served_by") else ""
+            print(f"editor {ed}: {s['cli']} CLI, model={s['model']} effort={s['effort']}{served} "
+                  f"-> runs/<bench>/{R.editor_label(cfg, ed)}/")
     if a.cmd == "editors":
         from . import sandbox as S
 
-        for ed in ("claude", "codex"):
+        for ed in EDITORS:
             print(f"\n{ed} command inside the sandbox:\n  " + " ".join(S.editor_cmd(cfg, ed, "<prompt>", None)))
+        return
+    if a.cmd == "preflight":
+        _preflight(cfg, a.editor)
         return
 
     if a.cmd == "prepare":
@@ -81,6 +92,19 @@ def main(argv=None) -> None:
             s_ = json.loads(path.read_text())
             print(f"{bench}: {len(s_['tuning'])} tuning / {len(s_['heldout'])} held-out (seed {s_['seed']})")
         B.load_massive_labels(cfg)
+        return
+
+    if a.cmd == "activity":
+        from pathlib import Path
+
+        from . import activity
+        from .config import p
+
+        dirs = [Path(d) for d in a.run_dirs] or sorted(x for x in p(cfg, "runs").glob("*/*/attempt*") if x.is_dir())
+        for d in dirs:
+            md = activity.build(d)
+            flags = json.loads((d / "activity_flags.json").read_text())
+            print(f"{md}  ({flags['high']} high-severity flags; {flags['counts'] or 'none'})")
         return
 
     if a.cmd == "baseline":
@@ -135,6 +159,49 @@ def main(argv=None) -> None:
         print(R.report(cfg))
     elif a.cmd == "report":
         print(R.report(cfg))
+
+
+def _preflight(cfg, editors) -> None:
+    """Readiness checks without running any model: Docker + images, editor logins, local model server and
+    the sandbox -> forwarder -> server path."""
+    import os
+    from pathlib import Path
+
+    from . import sandbox as S
+
+    def line(ok, what, detail=""):
+        print(f"[{'ok' if ok else 'FAIL'}] {what}{(' - ' + detail) if detail else ''}")
+        return ok
+
+    ok, msg = S.docker_ok()
+    if not line(ok, "Docker daemon", msg):
+        return
+    imgs = [cfg["sandbox"][k] for k in ("image", "proxy_image", "forwarder_image")]
+    missing = [i for i in imgs if S.sh(["docker", "image", "inspect", i], check=False, capture=True).returncode]
+    line(not missing, "sandbox images", f"missing {missing}: run `wsbench sandbox-build`" if missing else "")
+    for ed in editors:
+        e = cfg["editors"][ed]
+        if S.is_local(cfg, ed):
+            ok, msg = S.local_server_check(cfg, ed)
+            if line(ok, f"{ed}: host model server", msg) and not missing:
+                S.ensure_local_forwarder(cfg, ed)
+                port, fwd = e["server"]["port"], cfg["sandbox"]["forwarder_name"]
+                r = S.sh(["docker", "run", "--rm", "--network", cfg["sandbox"]["local_network"], cfg["sandbox"]["image"],
+                          "curl", "-s", "-m", "10", f"http://{fwd}:{port}/v1/models"], check=False, capture=True)
+                seen = e["model"] in r.stdout
+                line(seen, f"{ed}: sandbox -> forwarder -> MLX-Serve", "model listed" if seen else (r.stdout + r.stderr)[:200])
+                r = S.sh(["docker", "run", "--rm", "--network", cfg["sandbox"]["local_network"], cfg["sandbox"]["image"],
+                          "curl", "-s", "-o", "/dev/null", "-m", "8", "-w", "%{http_code}", "https://chatgpt.com"],
+                         check=False, capture=True)
+                line(r.stdout.strip() in ("", "000"), f"{ed}: sandbox has no internet", f"got HTTP {r.stdout.strip()}"
+                     if r.stdout.strip() not in ("", "000") else "")
+                S.stop_local_forwarder(cfg)
+        elif e.get("cli") == "codex":
+            auth = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "auth.json"
+            line(auth.exists(), f"{ed}: Codex ChatGPT login", str(auth) if auth.exists() else "run `codex login`")
+        elif e.get("cli") == "claude":
+            line(bool(os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")), f"{ed}: Claude token",
+                 "found" if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") else "put CLAUDE_CODE_OAUTH_TOKEN in .env")
 
 
 def _load_dotenv() -> None:

@@ -64,6 +64,20 @@ editors:
     model: claude-opus-5-5
     effort: max
     disable_subagents: true
+  # Local editor: Inkling 2 Mini served on this Mac by the MLX-Serve app, driven by the same Codex CLI
+  # agent loop as GPT (only the model differs). The sandbox reaches MLX-Serve through a one-port forwarder
+  # on its own internal network and has no internet access at all.
+  inkling:
+    cli: codex
+    model: ddalcu/Inkling-2-Mini-MLX-8bit   # model id as listed by MLX-Serve's /v1/models
+    reasoning_effort: xhigh                  # MLX-Serve's default for this model; client may override
+    disable_subagents: true
+    server:
+      host_url: http://127.0.0.1:11234       # MLX-Serve on the host (Settings -> port 11234, host 0.0.0.0)
+      port: 11234
+      wire_api: responses                    # MLX-Serve implements /v1/responses
+      context_window: 524288                 # MLX-Serve ctx_size for this model
+      stream_idle_timeout_ms: 1800000        # long thinking turns on local hardware
 
 attempt:
   attempts_per_benchmark: 2
@@ -76,6 +90,11 @@ sandbox:
   network: wsbench-internal  # internal docker network: no direct internet
   proxy_image: wsbench-proxy:latest
   proxy_name: wsbench-proxy
+  # Local-model editors: separate internal network whose only reachable endpoint is a forwarder to the
+  # MLX-Serve port on the host (no internet; Claude/GPT sandboxes are not on this network).
+  local_network: wsbench-local
+  forwarder_image: wsbench-forwarder:latest
+  forwarder_name: wsbench-mlxserve
   # Only the editor CLIs' own API hosts are reachable from inside the sandbox.
   allowed_hosts:
     - api.anthropic.com
