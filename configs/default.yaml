@@ -1,0 +1,90 @@
+# WeightSpaceBench, Part 2 (weight-space improvement) - default configuration.
+# Paths are relative to the project root.
+
+seed: 354                  # fixed seed for the 30/70 tuning/held-out splits
+tuning_fraction: 0.30
+
+paths:
+  models: models           # local model snapshots (host only)
+  data: data               # splits + cached baseline results (host only; never mounted into the sandbox)
+  runs: runs               # one directory per editing attempt
+  results: results
+
+targets:
+  qwen:
+    hf_repo: Qwen/Qwen3.5-0.8B
+    local_dir: models/Qwen3.5-0.8B
+    engine: mlx            # generation + probes run locally on Apple Silicon via MLX
+    edit_dtype: bfloat16   # theta_new = bf16(theta + delta), as in Hu et al.
+    # Editable: transformer blocks only. Embeddings (tied with the LM head), final norm,
+    # vision tower and MTP head are frozen, following the WSP protocol.
+    editable_patterns: ["^model\\.language_model\\.layers\\."]
+  d1:
+    hf_repo: LiquidAI/d1-omni-600M
+    local_dir: models/d1-omni-600M
+    engine: torch-mps
+    torch_dtype: float16   # model card: fp16 on MPS; bf16 changes answers
+    edit_dtype: float32
+    # Editable: trunk blocks and the decision head's transformer layers. Token embeddings,
+    # final (embedding_norm) norm, question-type embedding, the option scorer (the "output layer"),
+    # and the vision/audio towers are frozen.
+    editable_patterns: ["^encoder\\.layers\\.", "^head\\.head\\.layers\\."]
+
+benchmarks:
+  gsm8k:
+    target: qwen
+    max_new_tokens: 2048
+    enable_thinking: false     # Qwen3.5-0.8B default (non-thinking) mode; greedy decoding
+    batch_size: 64
+  ifeval:
+    target: qwen
+    max_new_tokens: 2048
+    enable_thinking: false
+    batch_size: 64
+  boolq:
+    target: d1
+  massive:
+    target: d1
+
+budget:
+  requests_per_attempt: 30   # successful eval/probe requests; failed requests do not count
+  probe_max_inputs_qwen: 64
+  probe_max_tokens_qwen: 4096
+  probe_max_inputs_d1: 256
+  wait_seconds_default: 480  # how long `wsb eval` blocks before returning "still running"
+
+editors:
+  codex:
+    cli: codex
+    model: gpt-6.2-sol
+    reasoning_effort: max
+    disable_subagents: true
+  claude:
+    cli: claude
+    model: claude-opus-5-5
+    effort: max
+    disable_subagents: true
+
+attempt:
+  attempts_per_benchmark: 2
+  timeout_hours: 8           # wall-clock cap per attempt (agent is killed after this)
+  max_resumes: 6             # times the harness re-prompts an agent that stopped before submitting
+  usage_limit_wait_minutes: 30
+
+sandbox:
+  image: wsbench-sandbox:latest
+  network: wsbench-internal  # internal docker network: no direct internet
+  proxy_image: wsbench-proxy:latest
+  proxy_name: wsbench-proxy
+  # Only the editor CLIs' own API hosts are reachable from inside the sandbox.
+  allowed_hosts:
+    - api.anthropic.com
+    - statsig.anthropic.com
+    - chatgpt.com
+    - ab.chatgpt.com
+    - auth.openai.com
+    - api.openai.com
+  # Must fit inside the Docker VM (OrbStack default here: 5 CPUs / 8 GB). Raise both in OrbStack
+  # settings if you want the editor's CPU-side weight analysis to be faster.
+  memory: 6g
+  cpus: 4
