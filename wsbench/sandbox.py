@@ -200,7 +200,9 @@ def docker_run_cmd(cfg: dict, editor: str, name: str, workspace: Path, model_dir
 def session_id_from_transcript(editor: str, path: Path) -> str | None:
     if not path.exists():
         return None
-    for line in path.read_text(errors="replace").splitlines():
+    with open(path, errors="replace") as f:
+        head = [line for _, line in zip(range(200), f)]  # the id is in the first events; don't read MBs
+    for line in head:
         try:
             ev = json.loads(line)
         except json.JSONDecodeError:

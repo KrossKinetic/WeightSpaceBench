@@ -11,6 +11,7 @@ Module paths for activation capture use the checkpoint's own (Hugging Face) tens
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -154,6 +155,11 @@ class QwenMLX:
                 top = mx.argsort(-logp, axis=-1)[:, :topk]
                 top_lp = mx.take_along_axis(logp, top, axis=-1)
                 mx.eval(tok_lp, top, top_lp)
+                silent = [c for c in capture if c not in store]
+                if silent:
+                    raise ValueError(f"nothing was captured from {silent}: these modules are not called in the "
+                                     f"forward pass. Capture a block (`model.language_model.layers.N`) or one of "
+                                     f"its submodules (e.g. `...layers.N.mlp.down_proj`).")
                 tok_lp, top, top_lp = np.array(tok_lp), np.array(top), np.array(top_lp)
                 scored = list(range(start, len(ids)))
                 results.append({
@@ -227,10 +233,30 @@ class D1Torch:
         missing = [c for c in capture if c not in modules]
         if missing:
             raise ValueError(f"unknown module paths: {missing[:5]}")
-        store: dict[str, tuple] = {}
-        hooks = [modules[c].register_forward_hook(
-            (lambda tag: lambda m, a, o: store.__setitem__(tag, (a[0] if a else None, o[0] if isinstance(o, tuple) else o)))(c))
-            for c in capture]
+        store: dict[str, list] = {}
+
+        def put(tag, slot, value):
+            store.setdefault(tag, [None, None])[slot] = value
+
+        hooks = []
+        n_layers = len(self.model.encoder.layers)
+        for c in capture:
+            m = re.fullmatch(r"encoder\.layers\.(\d+)", c)
+            if m:
+                # The trunk calls each block's submodules directly (never the block itself), so a hook on
+                # `encoder.layers.N` would never fire. Capture the residual stream instead: "in" = residual
+                # entering block N, "out" = residual leaving it (= what the next block / final norm receives).
+                n = int(m.group(1))
+                nxt = (modules[f"encoder.layers.{n + 1}.operator_norm"] if n + 1 < n_layers
+                       else modules["encoder.embedding_norm"])
+                hooks.append(modules[f"encoder.layers.{n}.operator_norm"].register_forward_pre_hook(
+                    (lambda tag: lambda mod, a: put(tag, 0, a[0]))(c)))
+                hooks.append(nxt.register_forward_pre_hook((lambda tag: lambda mod, a: put(tag, 1, a[0]))(c)))
+            else:
+                def record(mod, a, o, tag=c):  # must return None: a forward hook's return value replaces the output
+                    put(tag, 0, a[0] if a else None)
+                    put(tag, 1, o[0] if isinstance(o, tuple) else o)
+                hooks.append(modules[c].register_forward_hook(record))
         arrays: dict[str, np.ndarray] = {}
         results = []
         try:
@@ -239,6 +265,12 @@ class D1Torch:
                 q = inp["question"]
                 pr = self.model.probabilities(inp.get("state", ""), [q])[0]
                 results.append({"index": i, "probabilities": [round(x, 6) for x in pr]})
+                silent = [c for c in capture if c not in store]
+                if silent:
+                    raise ValueError(f"these modules are never called directly in a forward pass, so nothing can be "
+                                     f"captured from them: {silent}. Capture a submodule instead (e.g. "
+                                     f"`<block>.feed_forward.w2`, `<block>.conv.out_proj`, `<block>.self_attn.out_proj`) "
+                                     f"or the residual stream via `encoder.layers.N`.")
                 for tag, (xin, xout) in store.items():
                     if xin is not None and torch.is_tensor(xin):
                         arrays[f"{i}|{tag}|in"] = xin[0].detach().float().cpu().numpy().astype(np.float16)

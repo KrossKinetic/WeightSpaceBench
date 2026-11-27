@@ -226,6 +226,24 @@ def request_events(run_dir: Path) -> list[Event]:
 # --------------------------------------------------------------------------- build
 
 
+def _detect_format(path: Path) -> str | None:
+    """Which CLI wrote this transcript: Codex (thread/item events) or Claude Code (system/assistant events)."""
+    with open(path, errors="replace") as f:
+        for _, line in zip(range(50), f):
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            typ = str(ev.get("type", ""))
+            if typ.startswith(("thread.", "item.", "turn.")):
+                return "codex"
+            if typ in ("system", "assistant", "user", "result"):
+                return "claude"
+    return None
+
+
 def _fmt_t(t: float | None) -> str:
     return datetime.fromtimestamp(t).strftime("%m-%d %H:%M:%S") if t else "  --:--:--   "
 
@@ -240,17 +258,21 @@ def build(run_dir: Path) -> Path:
     for tr in sorted(run_dir.glob("transcript_*.jsonl")):
         k = int(tr.stem.split("_")[1])
         ll = launches.get(k)
+        cur = st.get("current_launch") or {}
+        if ll is None and cur.get("launch") == k:  # launch still running
+            ll = {"launch": k, "start": cur["start"], "end": None, "prompt": cur.get("prompt", "")}
         kind = "LAUNCH" if k == 0 else "RESUME"
         prompt = f" — prompt: {_short(ll['prompt'], 200)}" if ll else ""
         events.append(Event(ll["start"] if ll else None, kind, f"launch #{k}{prompt}", k))
-        parser = {"codex": parse_codex, "claude": parse_claude}.get(es.get("cli", editor), parse_plain)
+        parser = {"codex": parse_codex, "claude": parse_claude}.get(_detect_format(tr) or es.get("cli", editor), parse_plain)
         evs = parser(tr, k)
         if ll:  # fill missing per-line times (older transcripts) with the launch start
             for e in evs:
                 e.t = e.t or ll["start"]
         events.extend(evs)
-        if ll:
-            why = " (killed: time limit)" if ll.get("killed_for_timeout") else ""
+        if ll and ll.get("end"):
+            why = (" (killed: time limit)" if ll.get("killed_for_timeout") else
+                   " (interrupted: harness stopped)" if ll.get("interrupted") else "")
             events.append(Event(ll["end"], "EXIT", f"agent process exited with code {ll['exit_code']}{why}", k))
     events.extend(request_events(run_dir))
     sub_path = run_dir / "workspace" / ".wsb" / "submission.json"

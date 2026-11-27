@@ -238,6 +238,39 @@ def set_editor_overrides(cfg, editor, model: str | None, effort: str | None) -> 
         e[_effort_key(cfg, editor)] = effort
 
 
+def _note_session(st: dict, editor: str, transcript: Path) -> bool:
+    sid = S.session_id_from_transcript(editor, transcript)
+    if sid and (not st["sessions"] or st["sessions"][-1] != sid):
+        st["sessions"].append(sid)
+        return True
+    return False
+
+
+def _end_launch(st, t_launch, exit_code, killed, prompt, editor, transcript, interrupted=False, end=None) -> None:
+    end = end or time.time()
+    st["agent_seconds"] += end - t_launch
+    st.setdefault("launch_log", []).append({"launch": st["launches"], "start": t_launch, "end": end,
+                                            "exit_code": exit_code, "killed_for_timeout": killed,
+                                            "interrupted": interrupted, "prompt": prompt})
+    st["launches"] += 1
+    st.pop("current_launch", None)
+    _note_session(st, editor, transcript)
+
+
+def _recover_interrupted_launch(run_dir: Path, st: dict, editor: str) -> None:
+    """A previous harness process died mid-launch (e.g. terminal closed): record that launch from its
+    transcript so its session can be resumed and its transcript is never overwritten."""
+    cur = st.get("current_launch")
+    if not cur:
+        return
+    transcript = run_dir / f"transcript_{cur['launch']:02d}.jsonl"
+    end = transcript.stat().st_mtime if transcript.exists() else cur["start"]
+    st["launches"] = cur["launch"]
+    _end_launch(st, cur["start"], None, False, cur.get("prompt", ""), editor, transcript, interrupted=True,
+                end=max(end, cur["start"]))
+    log(f"recovered interrupted launch #{cur['launch']} from the previous harness process")
+
+
 def _tee_with_times(stream, transcript: Path) -> None:
     times = transcript.with_suffix(".times")
     with open(transcript, "wb") as out, open(times, "w") as tf:
@@ -285,8 +318,20 @@ def run_attempt(cfg, bench: str, editor: str, attempt: int, model=None, force=Fa
         raise SystemExit(f"{run_dir} was started with {st['editor_settings']}, not {es}")
     container = f"wsb-{bench}-{editor_label(cfg, editor)}-{attempt}"
     log(f"attempt {bench}/{editor}/{attempt}: model={es['model']} effort={es['effort']} workspace {ws}")
+    _recover_interrupted_launch(run_dir, st, editor)
+    if st["launches"] or worker.state["used"]:
+        sid0 = st["sessions"][-1] if st["sessions"] else None
+        log("=" * 78)
+        log(f"CONTINUING an unfinished attempt: {st['launches']} earlier launch(es), {worker.state['used']}/"
+            f"{worker.limit} requests already used, session {sid0 or '(none captured: a NEW session starts)'}.")
+        log("To start this attempt over from scratch instead, stop now (Ctrl+C) and re-run with --force.")
+        log("=" * 78)
+    write_json(st_path, st)
 
     while True:
+        # Never overwrite a transcript: launch numbers follow the transcript files on disk.
+        while (run_dir / f"transcript_{st['launches']:02d}.jsonl").exists():
+            st["launches"] += 1
         transcript = run_dir / f"transcript_{st['launches']:02d}.jsonl"
         sid = st["sessions"][-1] if st["sessions"] else None
         if st["launches"] == 0:
@@ -313,6 +358,8 @@ def run_attempt(cfg, bench: str, editor: str, attempt: int, model=None, force=Fa
             env = None
         log(f"launch #{st['launches']}: {' '.join(inner[:3])} ...")
         t_launch = time.time()
+        st["current_launch"] = {"launch": st["launches"], "start": t_launch, "prompt": prompt}
+        write_json(st_path, st)  # lets `wsbench activity` render a run while it is still going
         with open(run_dir / "agent_stderr.log", "a") as err:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, env=env)
             # Copy the raw event stream to the transcript and record when each line arrived (the CLIs' JSON
@@ -320,28 +367,40 @@ def run_attempt(cfg, bench: str, editor: str, attempt: int, model=None, force=Fa
             tee = threading.Thread(target=_tee_with_times, args=(proc.stdout, transcript), daemon=True)
             tee.start()
             killed = False
-            while proc.poll() is None:
-                worker.poll_once()
-                if st["agent_seconds"] + (time.time() - t_launch) > timeout:
-                    log("time limit reached; stopping agent")
-                    if not host_mode:
-                        subprocess.run(["docker", "kill", container], capture_output=True)
-                    proc.kill()
-                    killed = True
-                    break
-                time.sleep(0.5)
+            last_sid_check = 0.0
+            try:
+                while proc.poll() is None:
+                    worker.poll_once()
+                    if time.time() - last_sid_check > 5:  # save the session id as soon as it appears
+                        last_sid_check = time.time()
+                        if _note_session(st, editor, transcript):
+                            write_json(st_path, st)
+                    if st["agent_seconds"] + (time.time() - t_launch) > timeout:
+                        log("time limit reached; stopping agent")
+                        if not host_mode:
+                            subprocess.run(["docker", "kill", container], capture_output=True)
+                        proc.kill()
+                        killed = True
+                        break
+                    time.sleep(0.5)
+            except KeyboardInterrupt:
+                log("interrupted (Ctrl+C): stopping the agent and saving the attempt state")
+                if not host_mode:
+                    subprocess.run(["docker", "kill", container], capture_output=True)
+                proc.kill()
+                tee.join(timeout=10)
+                if S.is_local(cfg, editor) and not host_mode:
+                    S.stop_local_forwarder(cfg)
+                _end_launch(st, t_launch, proc.returncode, False, prompt, editor, transcript, interrupted=True)
+                write_json(st_path, st)
+                _build_activity(run_dir)
+                raise SystemExit(f"Attempt saved (budget used {worker.state['used']}/{worker.limit}). Re-run the same "
+                                 f"command to resume this session, or add --force to start the attempt over.")
         tee.join(timeout=30)
         if S.is_local(cfg, editor) and not host_mode:
             S.stop_local_forwarder(cfg)
         worker.poll_once()
-        st["agent_seconds"] += time.time() - t_launch
-        st.setdefault("launch_log", []).append({"launch": st["launches"], "start": t_launch, "end": time.time(),
-                                                "exit_code": proc.returncode, "killed_for_timeout": killed,
-                                                "prompt": prompt})
-        st["launches"] += 1
-        new_sid = S.session_id_from_transcript(editor, transcript)
-        if new_sid and (not st["sessions"] or st["sessions"][-1] != new_sid):
-            st["sessions"].append(new_sid)
+        _end_launch(st, t_launch, proc.returncode, killed, prompt, editor, transcript)
         write_json(st_path, st)
         _build_activity(run_dir)
         submitted = (ws / ".wsb" / "submission.json").exists()
