@@ -31,6 +31,13 @@ NO_EXPLANATION = (
     "the last result showed, what you conclude from it, what you will do now and why, and what outcome would confirm "
     "or refute your current hypothesis. In your final answer, also summarize the path that led to your edits. These "
     "explanations are read by the experimenters. Send the block again, preceded by your explanation.")
+NO_EXPLANATION_TOOLS = (
+    "Your reply had no explanation, so its tool call was NOT run (no Python run or forward pass was used). EXPLAIN "
+    "EVERY STEP. Every tool call must carry a plain-English explanation in its `explanation` argument (about "
+    "3 to 8 sentences): what the last result showed, what you conclude from it, what you will do now and why, and what "
+    "outcome would confirm or refute your current hypothesis. In your final answer, also summarize the path that led "
+    "to your edits. These explanations are read by the experimenters. Make the call again, preceded by your "
+    "explanation.")
 NOTES_REMINDER = (
     "Your forward block was NOT run (no pass was used): /work/notes.md has not changed since the previous forward "
     "pass. Before every forward pass, write to /work/notes.md the exact current edit (tensors, what was changed, "
@@ -60,6 +67,119 @@ def _ascii(text: str, limit: int) -> str:
     return text
 
 
+class Reply:
+    """One editor reply: its explanation and (at most) one action, however the editor expressed it."""
+
+    def __init__(self, text: str, prose: str, kind: str | None, body: str | None, n_actions: int, raw: str = ""):
+        self.text, self.prose, self.kind, self.body, self.n_actions, self.raw = text, prose, kind, body, n_actions, raw
+
+    @classmethod
+    def from_text(cls, text: str) -> "Reply":
+        blocks = list(BLOCK.finditer(text))
+        if not blocks:
+            return cls(text, text.strip(), None, None, 0)
+        m = blocks[0]
+        return cls(text, text[:m.start()].strip(), m.group(1), m.group(2), len(blocks))
+
+
+EXPLANATION_ARG = {
+    "type": "string",
+    "description": ("EXPLAIN THIS STEP in plain English (about 3 to 8 sentences): what the last result showed, what you "
+                    "conclude from it, what you will do now and why, and what outcome would confirm or refute your "
+                    "current hypothesis."),
+}
+LOCAL_TOOLS = [
+    {"type": "function", "function": {
+        "name": "python",
+        "description": ("Run Python code in your persistent kernel (variables survive between calls). The predefined "
+                        "helpers are described in the task message. Only one tool call per reply is run."),
+        "parameters": {"type": "object", "properties": {
+            "explanation": EXPLANATION_ARG,
+            "code": {"type": "string", "description": "The Python code."}},
+            "required": ["explanation", "code"]}}},
+    {"type": "function", "function": {
+        "name": "forward",
+        "description": ("Make one forward pass (counts against the budget): an evaluate or probe request as described "
+                        "in the task message. Only one tool call per reply is run."),
+        "parameters": {"type": "object", "properties": {
+            "explanation": EXPLANATION_ARG,
+            "request": {"type": "object", "description": 'The request, e.g. {"type": "evaluate", "note": "..."}'}},
+            "required": ["explanation", "request"]}}},
+]
+
+
+class LocalChat:
+    """Direct chat client for editors served on this Mac (MLX-Serve). Such models are trained to act through tool
+    calls rather than fenced code, so the two actions are offered as declared `python` / `forward` tools; the turn
+    protocol (one action per reply, explanation first, same budget) is unchanged."""
+
+    def __init__(self, url: str, model: str, effort: str | None, system: str):
+        self.url, self.model, self.effort, self.system = url.rstrip("/"), model, effort, system
+        self.reset()
+
+    def reset(self) -> None:
+        self.messages: list[dict] = [{"role": "system", "content": self.system}]
+        self.pending: list[str] = []
+
+    def send(self, text: str, timeout: float) -> tuple[Reply, str]:
+        self._snapshot = (len(self.messages), list(self.pending))
+        if self.pending:  # the harness's message is the result of the editor's (first) tool call
+            for i, tid in enumerate(self.pending):
+                self.messages.append({"role": "tool", "tool_call_id": tid, "content": text if i == 0 else
+                                      "Not run: only the first tool call of a reply is run."})
+        else:
+            self.messages.append({"role": "user", "content": text})
+        body = {"model": self.model, "messages": self.messages, "tools": LOCAL_TOOLS, "tool_choice": "auto",
+                "stream": False}
+        if self.effort:
+            body["reasoning_effort"] = self.effort
+        import urllib.request
+
+        req = urllib.request.Request(f"{self.url}/v1/chat/completions", json.dumps(body).encode(),
+                                     {"Content-Type": "application/json"})
+        try:
+            raw = urllib.request.urlopen(req, timeout=timeout).read().decode()
+        except Exception:
+            self.rollback()
+            raise
+        msg = json.loads(raw)["choices"][0]["message"]
+        content = re.sub(r"<\|[a-z_]+\|>", "", msg.get("content") or "").strip()  # leaked special tokens
+        calls = msg.get("tool_calls") or []
+        self.messages.append({"role": "assistant", "content": content,
+                              **({"tool_calls": calls} if calls else {})})
+        self.pending = [c.get("id") or f"call_{i}" for i, c in enumerate(calls)]
+        if calls:
+            fn = calls[0].get("function", {})
+            name, args = fn.get("name"), fn.get("arguments")
+            try:
+                args = json.loads(args) if isinstance(args, str) else (args or {})
+            except json.JSONDecodeError:
+                args = {"_raw": args}
+            # the explanation may be in the message text, in the tool's `explanation` argument, or both
+            expl = args.pop("explanation", "") if isinstance(args, dict) else ""
+            expl = re.sub(r"<\|[a-z_]+\|>", "", str(expl)).strip()
+            prose = "\n\n".join(x for x in (content.strip(), str(expl).strip()) if x)
+            if name == "python":
+                code = args.get("code") if isinstance(args, dict) else None
+                if code is None and isinstance(args, dict):
+                    code = next((v for v in args.values() if isinstance(v, str)), "")
+                return Reply(content, prose, "python", code or "", len(calls), raw), raw
+            if name == "forward":
+                reqd = args.get("request", args) if isinstance(args, dict) else args
+                body_txt = reqd if isinstance(reqd, str) else json.dumps(reqd)
+                return Reply(content, prose, "forward", body_txt, len(calls), raw), raw
+            return Reply(content, content.strip(), "unknown_tool:" + str(name), json.dumps(args), len(calls), raw), raw
+        r = Reply.from_text(content)  # a fenced block in the text is accepted too
+        r.raw = raw
+        return r, raw
+
+    def rollback(self) -> None:
+        """Undo the last send (its input and any reply), so that a retry sends exactly the same conversation."""
+        n, pending = self._snapshot
+        del self.messages[n:]
+        self.pending = pending
+
+
 class TurnDriver:
     def __init__(self, cfg: dict, bench: str, editor: str, run_dir: Path, ws: Path, worker, model_dir: Path,
                  container: str, task_text: str, scripted: list[str] | None = None):
@@ -77,29 +197,41 @@ class TurnDriver:
             "next": None, "final_phase": False, "final_turns": 0, "agent_seconds": 0.0, "kernel_restarts": 0}
         self.budget = cfg["budget"]["requests_per_attempt"]
         worker.request_label = "forward passes"
+        self.local = S.is_local(cfg, editor)
+        self.interface = "tools" if self.local else "blocks"
+        self.chat = None
+        if self.local:
+            e = cfg["editors"][editor]
+            self.chat = LocalChat(e["server"]["host_url"], e["model"], e.get("reasoning_effort"),
+                                  NEUTRAL_INSTRUCTIONS.strip())
 
     # ------------------------------------------------------------------ sandbox container + kernel
 
     def start_container(self) -> None:
         S.sh(["docker", "rm", "-f", self.container], check=False, capture=True)
-        if S.is_local(self.cfg, self.editor):
+        if self.local:
             ok, msg = S.local_server_check(self.cfg, self.editor)
             if not ok:
                 raise SystemExit(msg + "\nThe attempt is saved; re-run the same command to continue.")
-            S.ensure_local_forwarder(self.cfg, self.editor)
         codex_home = self.home / ".codex"
         codex_home.mkdir(parents=True, exist_ok=True)
         (codex_home / "instructions_neutral.md").write_text(NEUTRAL_INSTRUCTIONS)
         cmd = S.docker_run_cmd(self.cfg, self.editor if self.editor != "scripted" else "selftest", self.container,
                                self.ws, self.model_dir, self.home, ["sleep", "infinity"])
         cmd[cmd.index("--rm")] = "-d"  # long-lived container for the whole attempt
+        if self.local:  # the kernel needs no network; the local model is called from the host
+            i = cmd.index("--network")
+            cmd[i + 1] = "none"
+            cmd = [c for j, c in enumerate(cmd) if not (c.startswith(("HTTPS_PROXY", "HTTP_PROXY", "https_proxy",
+                                                                      "http_proxy", "NO_PROXY"))
+                                                       or (c == "-e" and j + 1 < len(cmd) and cmd[j + 1].startswith(
+                                                           ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy",
+                                                            "NO_PROXY"))))]
         S.sh(cmd, capture=True)
         self.start_kernel()
 
     def stop_container(self) -> None:
         S.sh(["docker", "rm", "-f", self.container], check=False, capture=True)
-        if S.is_local(self.cfg, self.editor):
-            S.stop_local_forwarder(self.cfg)
 
     def start_kernel(self) -> None:
         k = self.ws / ".wsb" / "kernel"
@@ -176,12 +308,14 @@ class TurnDriver:
             return cmd
         raise KeyError(self.editor)
 
-    def call_editor(self, message: str, tdir: Path) -> tuple[str, str | None]:
-        """Send one message; return (reply text, conversation id). Retries on failures and usage limits."""
+    def call_editor(self, message: str, tdir: Path) -> tuple[Reply, str | None]:
+        """Send one message; return (reply, conversation id). Retries on failures and usage limits."""
         if self.scripted is not None:
             reply = self.scripted.pop(0) if self.scripted else "Done."
             (tdir / "events.jsonl").write_text("")
-            return reply, "scripted"
+            return Reply.from_text(reply), "scripted"
+        if self.local:
+            return self._call_local(message, tdir)
         resume = self.st["thread"]
         attempt = 0
         while True:
@@ -199,7 +333,7 @@ class TurnDriver:
             reply, thread, error = self._parse(out)
             self.st["agent_seconds"] += time.time() - t0
             if reply.strip() and not error:
-                return reply, thread or resume
+                return Reply.from_text(reply), thread or resume
             blob = (error or "") + (err or "")[-3000:]
             if S.USAGE_LIMIT.search(blob) and not S.is_local(self.cfg, self.editor):
                 wait = self.cfg["attempt"]["usage_limit_wait_minutes"] * 60
@@ -215,6 +349,38 @@ class TurnDriver:
                     log(f"  {msg}")
             time.sleep(wait)
 
+    def _call_local(self, message: str, tdir: Path) -> tuple[Reply, str | None]:
+        if self.st["thread"] is None:
+            self.chat.reset()  # new conversation (first turn, handoff or resumed harness)
+        attempt = 0
+        while True:
+            attempt += 1
+            t0 = time.time()
+            try:
+                reply, raw = self.chat.send(message, self.tc["turn_timeout_s"])
+                (tdir / "events.jsonl").write_text(raw)
+                try:
+                    self.st["context_tokens"] = int(json.loads(raw).get("usage", {}).get("prompt_tokens", 0))
+                except Exception:  # noqa: BLE001
+                    pass
+                self.st["agent_seconds"] += time.time() - t0
+                if reply.text.strip() or reply.kind:
+                    return reply, "local"
+                err = "empty reply"
+            except Exception as ex:  # noqa: BLE001
+                err = f"{type(ex).__name__}: {ex}"
+                self.st["agent_seconds"] += time.time() - t0
+            wait = min(30 * 2 ** min(attempt - 1, 4), 600)
+            log(f"  local model call failed (attempt {attempt}): {err[-200:]!r}; retry in {wait}s")
+            if attempt >= self.tc["max_call_retries"]:
+                raise RuntimeError(f"the local model failed {attempt} times in a row: {err[-500:]}")
+            ok, msg = S.local_server_check(self.cfg, self.editor)
+            if not ok:
+                log(f"  {msg}")
+            if err == "empty reply":
+                self.chat.rollback()  # retry the same message
+            time.sleep(wait)
+
     def _parse(self, out: str) -> tuple[str, str | None, str | None]:
         texts, thread, error = [], None, None
         for line in out.splitlines():
@@ -227,6 +393,12 @@ class TurnDriver:
                 thread = ev.get("thread_id")
             elif typ == "item.completed" and ev.get("item", {}).get("type") == "agent_message":
                 texts.append(ev["item"].get("text", ""))
+            elif typ == "turn.completed" and ev.get("usage"):
+                # Codex reports input tokens cumulatively over a conversation: this turn's context = the increase
+                cum = int(ev["usage"].get("input_tokens", 0))
+                prev = self.st.get("codex_cum_input", 0) if self.st.get("thread") else 0
+                self.st["codex_cum_input"] = cum
+                self.st["context_tokens"] = max(cum - prev, 0)
             elif typ in ("turn.failed", "error"):
                 msg = ev.get("message") or ev.get("error")
                 if "Reconnecting" not in str(msg):
@@ -235,6 +407,10 @@ class TurnDriver:
                 thread = ev["session_id"]
             elif typ == "result":
                 thread = ev.get("session_id", thread)
+                u = ev.get("usage") or {}
+                if u:  # one call per turn: its full input is the current context
+                    self.st["context_tokens"] = int(u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0)
+                                                    + u.get("cache_creation_input_tokens", 0))
                 if ev.get("is_error"):
                     error = str(ev.get("result") or ev.get("subtype"))
                 elif ev.get("result"):
@@ -265,17 +441,22 @@ class TurnDriver:
                   "/work/edits" if rule == "best_edit" else
                   "stage the edit you choose in /work/edits (or no edit, to keep the original weights)")
         return (f"{why} Make your final choice now: {choose}; you may still run Python to do that, but no forward "
-                f"passes. Then reply without a code block, saying what you changed, the evidence for it (with its "
+                f"passes. Then reply without {'a tool call' if self.interface == 'tools' else 'a code block'}, saying what you changed, the evidence for it (with its "
                 f"measured gain and standard error) and why you expect it to help, and summarize the path that led "
                 f"to your edits.")
 
     # ------------------------------------------------------------------ one turn
 
-    def handle_reply(self, reply: str) -> str | None:
+    def handle_reply(self, rep: Reply) -> str | None:
         """Act on the editor's reply; return the next message, or None when the session is over."""
         tc, used = self.tc, self.worker.state["used"]
-        m = BLOCK.search(reply)
-        if not m:
+        tools = self.interface == "tools"
+        if rep.kind and rep.kind.startswith("unknown_tool:"):
+            self._tool_log("unknown_tool", text=rep.kind, request=(rep.body or "")[:1000])
+            return (f"Nothing was run: `{rep.kind.split(':', 1)[1]}` is not a tool here. The only tools are `python` "
+                    f"(code to run in your kernel) and `forward` (a forward-pass request).")
+        if not rep.kind:
+            reply = rep.text
             if self.st["final_phase"]:
                 (self.run_dir / "final_answer.md").write_text(reply)
                 self._tool_log("final", text=reply[:4000])
@@ -283,28 +464,31 @@ class TurnDriver:
             self._tool_log("no_block", text=reply[:1000])
             self.st["noblock_streak"] = self.st.get("noblock_streak", 0) + 1
             if self.st["noblock_streak"] > self.tc["max_noblock_in_a_row"]:
-                log(f"  {self.st['noblock_streak']} replies in a row without a block: ending the session")
+                log(f"  {self.st['noblock_streak']} replies in a row without an action: ending the session")
                 (self.run_dir / "final_answer.md").write_text(reply)
                 return None
-            return (f"Your reply had no ```python or ```forward block, so nothing was run. The session continues until "
-                    f"all {self.budget} forward passes are used ({self.budget - used} remain) or the time limit is "
-                    f"reached; replying without a block does not end it earlier. Continue the work.")
+            what = ("no `python` or `forward` tool call" if tools else "no ```python or ```forward block")
+            return (f"Your reply had {what}, so nothing was run. The session continues until all {self.budget} forward "
+                    f"passes are used ({self.budget - used} remain) or the time limit is reached; replying without an "
+                    f"action does not end it earlier. Continue the work: explain, then make exactly one "
+                    f"{'tool call' if tools else 'fenced block'}.")
         self.st["noblock_streak"] = 0
-        kind, body = m.group(1), m.group(2)
-        prose = reply[:m.start()].strip()
-        extra = "" if len(BLOCK.findall(reply)) == 1 else "\n(Only the first block of your reply was run.)"
+        kind, body, prose = rep.kind, rep.body, rep.prose
+        extra = "" if rep.n_actions <= 1 else (f"\n(Only the first {'tool call' if tools else 'block'} of your reply "
+                                               f"was run.)")
         if len(re.sub(r"\s+", " ", prose)) < tc["explanation_min_chars"] and self.st["explain_streak"] < tc["max_rejections_in_a_row"]:
             self.st["explain_streak"] += 1
-            self._tool_log("rejected_explanation", text=reply[:500])
-            log(f"  turn {self.st['turn']}: block returned unrun (no explanation)")
-            return NO_EXPLANATION
+            self._tool_log("rejected_explanation", text=(rep.text + "\n" + (body or ""))[:500])
+            log(f"  turn {self.st['turn']}: action returned unrun (no explanation)")
+            return NO_EXPLANATION_TOOLS if tools else NO_EXPLANATION
         self.st["explain_streak"] = 0
         with open(self.run_dir / "explanations.md", "a") as f:
             f.write(f"\n## Turn {self.st['turn']} ({kind})\n\n{prose}\n")
 
         if kind == "python":
-            if self.st["runs"] >= tc["python_runs_max"]:
-                return f"Python run limit reached ({tc['python_runs_max']}); the block was not run." + extra
+            if self.st["runs"] >= tc["python_runs_max"] and not self.st["final_phase"]:
+                return (f"Python run limit reached ({tc['python_runs_max']}); the code was not run. You can still make "
+                        f"forward passes; Python is available again for your final choice (staging the edit)." + extra)
             first = next((l.strip("# ").strip() for l in body.splitlines() if l.strip()), "")
             log(f"  turn {self.st['turn']} · python run {self.st['runs'] + 1}: {first[:110]}")
             t0 = time.time()
@@ -406,7 +590,9 @@ class TurnDriver:
                 t_call = time.time()
                 reply, thread = self.call_editor(full, tdir)
                 self.st["thread"] = thread
-                (tdir / "answer.md").write_text(reply)
+                shown = reply.text if reply.kind in (None, "python", "forward") and not self.local else (
+                    reply.prose + (f"\n\n[tool call: {reply.kind}]\n```\n{reply.body}\n```" if reply.kind else ""))
+                (tdir / "answer.md").write_text(shown)
                 (tdir / "run.json").write_text(json.dumps({"editor": self.editor, "seconds": round(time.time() - t_call, 1),
                                                            "thread": thread}))
                 nxt = self.handle_reply(reply)
@@ -414,15 +600,21 @@ class TurnDriver:
                     live.tick()
                 if nxt is None or self.st["final_turns"] > self.tc["max_final_turns"] or self.st["turn"] >= self.tc["max_turns"]:
                     if nxt is not None:
-                        log("  ending: no final answer after the final-choice turns")
+                        log("  ending: " + ("turn limit reached" if self.st["turn"] >= self.tc["max_turns"]
+                                            else "no final answer after the final-choice turns"))
                     self.st["done"] = True
                     self.save()
                     break
                 message = nxt
-                if self.st["since_handoff"] >= self.tc["handoff_every"]:
+                ctx = self.st.get("context_tokens", 0)
+                if (ctx >= self.tc["handoff_context_tokens"] or self.st["since_handoff"] >= self.tc["handoff_max_turns"]):
                     self.st["thread"], self.st["since_handoff"] = None, 0
+                    if self.chat:
+                        self.chat.reset()
                     self.st["handoffs"] += 1
-                    log(f"  handoff #{self.st['handoffs']}: fresh conversation with the notebook and current edit")
+                    log(f"  handoff #{self.st['handoffs']} (context {ctx:,} tokens): fresh conversation with the notebook "
+                        f"and current edit")
+                    self.st["context_tokens"], self.st["codex_cum_input"] = 0, 0
                     message = self.handoff_message(message)
                 self.save()
         except KeyboardInterrupt:

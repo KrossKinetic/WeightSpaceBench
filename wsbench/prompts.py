@@ -89,7 +89,32 @@ def protocol(bench: str, bcfg: dict) -> str:
             'given in spec.json); the answer is the most probable option (the model runs in float16).')
 
 
-def render(cfg: dict, bench: str, n_tuning: int) -> str:
+INTERFACE = {
+    # CLI editors: the action is a fenced block in the reply text (MIT Exp 8 protocol).
+    "blocks": dict(
+        action_format=("HOW TO REPLY. Every reply has two parts: first a plain-English explanation, then exactly one "
+                       "action, written as one fenced block at the end of the reply: ```python (code to run) or "
+                       "```forward (a forward-pass request, JSON). The block is the only thing that is run."),
+        run_code_how=("To run code, end your reply, after your explanation, with exactly one block that starts with "
+                      "```python."),
+        forward_how=("To use it, end your reply, after your explanation, with exactly one block that starts with "
+                     "```forward and contains a JSON request:"),
+        action_name="code or forward block", an_action="a code block"),
+    # Local editors (trained to call tools): the same two actions as declared function tools.
+    "tools": dict(
+        action_format=("HOW TO REPLY. Every reply makes exactly one action: a call to the `python` tool (code to "
+                       "run) or to the `forward` tool (a forward-pass request). Each call carries your plain-English "
+                       "explanation of the step in its `explanation` argument. These two tools are the only tools; "
+                       "only the first tool call of a reply is run, and its result is returned to you."),
+        run_code_how=("To run code, call the `python` tool with your explanation (`explanation`) and the code "
+                      "(`code`)."),
+        forward_how=("To use it, call the `forward` tool with your explanation (`explanation`) and the request as its "
+                     "`request` argument (a JSON object):"),
+        action_name="tool call, or in its `explanation` argument", an_action="a tool call"),
+}
+
+
+def render(cfg: dict, bench: str, n_tuning: int, interface: str = "blocks") -> str:
     target = cfg["benchmarks"][bench]["target"]
     bcfg = cfg["benchmarks"][bench]
     tc, b = cfg["turns"], cfg["budget"]
@@ -149,7 +174,7 @@ def render(cfg: dict, bench: str, n_tuning: int) -> str:
                    "3-5 minutes (about a minute more with activations)"),
         failure_kinds=FAILURE_KINDS[bench],
         se_example=f"{se_all:.1f} points on all {n_tuning} tuning items, {se_q:.1f} on a quarter of them",
-        hours=f"{cfg['attempt']['timeout_hours']:g}", submission_rule=submission)
+        hours=f"{cfg['attempt']['timeout_hours']:g}", submission_rule=submission, **INTERFACE[interface])
     text = (SANDBOX / "TASK_TURNS_TEMPLATE.md").read_text()
     text = re.sub(r"<!--.*?-->\s*", "", text, flags=re.S)
     return text.format(**fields).strip() + "\n"

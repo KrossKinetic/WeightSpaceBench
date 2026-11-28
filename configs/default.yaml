@@ -117,11 +117,15 @@ sandbox:
 
 # Settings of the `turns` scaffold (values follow the MIT Exp 8 harness unless noted).
 turns:
-  handoff_every: 40            # fresh conversation every N turns, carrying task + notebook + current edit
-  python_runs_max: 300
+  # Fresh conversation (task + notebook + current edit) when the conversation's context passes this many tokens.
+  # MIT restarted every 40 turns, which for their frontier editor took hours; a context-size trigger keeps the
+  # intent ("to keep it short") for editors of any speed.
+  handoff_context_tokens: 100000
+  handoff_max_turns: 400       # safety cap on turns per conversation
+  python_runs_max: 1000        # MIT: 300 for a ~20 h, 158-turn run; Python stays available for the final choice
   python_timeout_s: 900
   output_max_chars: 10000
-  explanation_min_chars: 80    # prose required before a block ("EXPLAIN EVERY STEP"); ~1-2 sentences
+  explanation_min_chars: 15    # an explanation must be present (MIT rejected only missing ones); the prompt asks for 3-8 sentences
   max_rejections_in_a_row: 2   # an unexplained block is returned unrun at most this many times in a row
   require_notes_before_forward: true   # a forward block is returned once if notes.md did not change since the last pass
   submission_rule: best_edit   # MIT notice 003: submit the best measured edit; "may_keep_original" allows no edit

@@ -191,7 +191,7 @@ def prepare_workspace(cfg, bench, editor, run_dir: Path, base_ckpt: BaseCheckpoi
     if scaffold_of(cfg, editor) == "turns":
         from . import prompts
 
-        (ws / "TASK.md").write_text(prompts.render(cfg, bench, len(tuning)))
+        (ws / "TASK.md").write_text(prompts.render(cfg, bench, len(tuning), "tools" if S.is_local(cfg, editor) else "blocks"))
         (ws / "notes.md").write_text("")
         return ws
     (ws / "TASK.md").write_text(task)

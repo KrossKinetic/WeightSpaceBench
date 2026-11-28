@@ -27,7 +27,7 @@ def namespace() -> dict:
     import numpy as np
     import torch
 
-    torch.set_grad_enabled(False)  # gradients are disabled (see the task's rules)
+    _disable_gradients(torch)
     return {
         "__name__": "__main__", "np": np, "torch": torch, "wsb": wsb,
         "NAMES": sorted(wsb.tensors()), "load": wsb.load, "load_original": wsb.load_original,
@@ -36,6 +36,38 @@ def namespace() -> dict:
 
 
 PROTECTED = ("NAMES", "load", "load_original", "save_edit", "drop_edit", "edited", "tok", "wsb")
+
+
+def _disable_gradients(torch) -> None:
+    """Gradients are not just switched off but unavailable: every way to compute one raises (task rule (a))."""
+    torch.set_grad_enabled(False)
+
+    def refuse(*_a, **_k):
+        raise PermissionError("gradients are disabled in this kernel (rule (a): no backward passes or autograd)")
+
+    real_set_grad = torch.set_grad_enabled
+
+    class _SetGrad(real_set_grad):  # still usable as torch.set_grad_enabled(False) / torch.no_grad()-style
+        def __init__(self, mode):
+            if mode:
+                refuse()
+            super().__init__(mode)
+
+    torch.set_grad_enabled = _SetGrad
+    torch.enable_grad = refuse
+    torch.Tensor.backward = refuse
+    torch.autograd.backward = refuse
+    torch.autograd.grad = refuse
+    for name in ("jacobian", "hessian", "vjp", "jvp", "vhp", "hvp"):
+        setattr(torch.autograd.functional, name, refuse)
+    try:
+        import torch.func as tf
+
+        for name in ("grad", "grad_and_value", "vjp", "jvp", "jacrev", "jacfwd", "hessian"):
+            setattr(tf, name, refuse)
+    except ImportError:
+        pass
+    torch.optim.Optimizer.step = refuse
 
 
 def run_cell(code: str, ns: dict) -> str:
