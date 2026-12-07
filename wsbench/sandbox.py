@@ -51,7 +51,7 @@ def build(cfg: dict) -> None:
 
 
 def is_local(cfg: dict, editor: str) -> bool:
-    """Editors whose model is served on this Mac (e.g. Inkling via MLX-Serve)."""
+    """Editors whose model is served on this Mac (e.g. Qwen4 via MLX-Serve)."""
     return "server" in cfg["editors"].get(editor, {})
 
 

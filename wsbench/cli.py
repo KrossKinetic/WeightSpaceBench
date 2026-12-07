@@ -18,7 +18,7 @@ import sys
 from . import benchmarks as B
 from .config import load_config
 
-EDITORS = ["claude", "codex", "inkling", "qwen4"]
+EDITORS = ["claude", "codex", "qwen4"]
 
 
 def main(argv=None) -> None:

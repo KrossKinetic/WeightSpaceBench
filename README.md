@@ -33,7 +33,7 @@ results) stay local and are git-ignored.
 |---|---|
 | **Targets** (always run locally) | **Qwen3.5-0.8B** (MLX, Apple Silicon), a generative LLM. **d1-omni-600M** (PyTorch on MPS, fp16), a classifier with a decision head over answer options. |
 | **Benchmarks** | GSM8K and IFEval on Qwen (greedy decoding). BoolQ and MASSIVE-en intent on d1 (argmax over options). |
-| **Editors** | `codex`: GPT-6.2 Sol through the Codex CLI. `claude`: Claude Opus 5.5 through Claude Code. `qwen4`: Qwen4-35B-A3B (6-bit MoE, MTP) served locally by MLX-Serve. `inkling`: Inkling 2 Mini (8-bit), also local. |
+| **Editors** | `codex`: GPT-6.2 Sol through the Codex CLI. `claude`: Claude Opus 5.5 through Claude Code. `qwen4`: Qwen4-35B-A3B (6-bit MoE, MTP) served locally by MLX-Serve. |
 | **Splits** | 30% tuning (the editor sees and evaluates on these) / 70% held-out (only the harness scores these). Fixed seed 354. |
 | **Budget** | 30 forward passes (evals + probes) per attempt; failed requests are free. 8 h wall-clock limit (16 h in the thinking-on config). |
 | **Main metric** | Held-out accuracy before vs after the edit, as a paired difference with its standard error. |
@@ -52,7 +52,7 @@ Cloud editors use **subscription logins** (ChatGPT / Claude plans), not API keys
 | term | meaning |
 |---|---|
 | **target** | The small model being edited (`qwen` = Qwen3.5-0.8B, `d1` = d1-omni-600M). Runs on the host only. |
-| **editor** | The model doing the editing (`codex`, `claude`, `qwen4`, `inkling`). Works inside the sandbox. |
+| **editor** | The model doing the editing (`codex`, `claude`, `qwen4`). Works inside the sandbox. |
 | **attempt** | One editing session: one editor, one benchmark, one attempt number. Has its own folder under `runs/`. |
 | **tuning / held-out** | The 30% / 70% split of a benchmark. The editor only ever sees tuning items. |
 | **forward pass** | A budgeted request (`evaluate` or `probe`) the harness runs on the target for the editor. |
@@ -136,14 +136,14 @@ adapted from their published logs under CC BY 4.0 (see `NOTICE.md`).
 `attempt.scaffold: agentic` keeps an earlier design where the CLI works freely with its own shell in the
 sandbox and calls a `wsb` toolkit itself.
 
-### Local editors (Qwen4, Inkling)
+### Local editor (Qwen4)
 
-Local editors run on the same Mac through the **MLX-Serve** app (`/v1/chat/completions`, port 11234). The
+The local editor runs on the same Mac through the **MLX-Serve** app (`/v1/chat/completions`, port 11234). The
 harness talks to it with its own client and declares two native tools, `python(explanation, code)` and
-`forward(explanation, request)`, so local models get exactly the same actions as the cloud editors. Fenced
+`forward(explanation, request)`, so the local model gets exactly the same actions as the cloud editors. Fenced
 code blocks and JSON-as-text tool calls are accepted as fallbacks.
 
-* Local-editor sandboxes have **no network at all**.
+* The local-editor sandbox has **no network at all**.
 * The local model and the target share the GPU, so evals run slower while the editor is generating. Scores
   are unaffected, since target decoding is deterministic.
 * Recommended MLX-Serve sampling for Qwen4 (from its `generation_config.json`): temperature 1.0, top_p 0.95,
