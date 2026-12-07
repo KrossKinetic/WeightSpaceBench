@@ -12,6 +12,19 @@ editor never sees**.
 This repository is the harness, the configs and the audit tooling. Run outputs (transcripts, checkpoints,
 results) stay local and are git-ignored.
 
+**Contents:** [At a glance](#at-a-glance) · [Quick start](#quick-start-checklist-humans-and-ai-agents) ·
+[How a run works](#how-a-run-works) · [Rules](#rules-and-how-they-are-enforced) · [Measurement](#measurement) ·
+[Configs](#configs) · [Setup](#setup) · [Running experiments](#running-experiments) ·
+[Data formats](#data-formats-and-interfaces) · [Extending the project](#extending-the-project) ·
+[Troubleshooting](#troubleshooting) · [Repository layout](#repository-layout)
+
+> **Note for AI coding agents.** This README is the source of truth. Follow the
+> [quick start](#quick-start-checklist-humans-and-ai-agents) in order and run each *check* before moving on.
+> Steps marked **(human)** need a person (logins, installing apps). Never commit `.env`, `runs*/`, `results*/`,
+> `data/`, `models*/` or any `agent_home/` folder: they hold tokens, CLI logins and large files, and
+> `.gitignore` already excludes them. Long GPU jobs (`baseline`, `run`, `grid`) take minutes to many hours;
+> give the user the command rather than starting them unasked. See also `AGENTS.md`.
+
 ---
 
 ## At a glance
@@ -33,6 +46,39 @@ results) stay local and are git-ignored.
 | MASSIVE en-US test | d1-omni-600M | 892 | 2,082 |
 
 Cloud editors use **subscription logins** (ChatGPT / Claude plans), not API keys. Local editors need no account.
+
+### Glossary
+
+| term | meaning |
+|---|---|
+| **target** | The small model being edited (`qwen` = Qwen3.5-0.8B, `d1` = d1-omni-600M). Runs on the host only. |
+| **editor** | The model doing the editing (`codex`, `claude`, `qwen4`, `inkling`). Works inside the sandbox. |
+| **attempt** | One editing session: one editor, one benchmark, one attempt number. Has its own folder under `runs/`. |
+| **tuning / held-out** | The 30% / 70% split of a benchmark. The editor only ever sees tuning items. |
+| **forward pass** | A budgeted request (`evaluate` or `probe`) the harness runs on the target for the editor. |
+| **overlay / edit** | Replacement tensors in `/work/edits/`. The original checkpoint is never modified. |
+| **turn** | One editor reply with exactly one action (`python` or `forward`). |
+| **handoff** | A fresh conversation (task + notebook + current edit) once the context passes 100K tokens. |
+
+---
+
+## Quick start checklist (humans and AI agents)
+
+Run from the repository root. Each step has a **check** with the expected result.
+
+| # | step | command | check / expected |
+|---|---|---|---|
+| 1 | **(human)** Apple Silicon Mac, macOS, ≥ 32 GB RAM (64 GB for the local Qwen4 editor) | — | `uname -m` prints `arm64` |
+| 2 | **(human)** Install Docker via [OrbStack](https://orbstack.dev) and start it | — | `docker info --format '{{.ServerVersion}}'` prints a version |
+| 3 | Install [uv](https://docs.astral.sh/uv/) | `curl -LsSf https://astral.sh/uv/install.sh \| sh` | `uv --version` |
+| 4 | Create the Python env | `uv sync` | `.venv/bin/wsbench -h` lists the commands |
+| 5 | Download targets + datasets, write splits (several GB) | `.venv/bin/wsbench prepare` | `models/Qwen3.5-0.8B/`, `models/d1-omni-600M/`, `data/splits/*.json` exist |
+| 6 | Build the sandbox images and networks | `.venv/bin/wsbench sandbox-build` | `docker images` lists `wsbench-sandbox`, `wsbench-proxy`, `wsbench-forwarder` |
+| 7 | Score the unedited targets (GPU; tens of minutes for all four benchmarks; ~1 h for GSM8K with thinking on) | `.venv/bin/wsbench baseline` | `data/cache/baseline_<bench>_summary.json`; GSM8K tuning ≈ 0.535, BoolQ ≈ 0.778 |
+| 8 | End-to-end test with a scripted editor (no LLM usage) | `.venv/bin/wsbench selftest --bench boolq` | finishes and writes `runs/boolq/selftest/attempt0/result.json` |
+| 9 | **(human)** Editor logins, only for the editors you'll use | see [Setup](#setup) | `.venv/bin/wsbench preflight --editor codex claude` shows `[ok]` lines |
+| 10 | Show exactly what each editor runs | `.venv/bin/wsbench editors` | model, effort and run folder per editor |
+| 11 | Start an attempt (long; up to 8 h) | `.venv/bin/wsbench run --bench boolq --editor codex --effort high --attempt 1` | live log; afterwards `runs/boolq/<editor>/attempt1/result.json` and `ACTIVITY.md` |
 
 ---
 
@@ -250,6 +296,129 @@ resumes an interrupted attempt; finished attempts are skipped.
 | `final_answer.md`, `final_checkpoint/`, `final_*.jsonl` | The editor's report, the submitted edit and its per-item scores. |
 | `workspace/` | What the editor saw, including `notes.md`. |
 | `agent_home/` | The sandbox home directory. **Contains CLI login files — never share it.** |
+
+---
+
+## Data formats and interfaces
+
+Useful when writing analysis scripts or extending the harness.
+
+**Items** (`data/items/<bench>.jsonl`, one JSON object per line; `id` is unique and stable):
+
+| bench | fields |
+|---|---|
+| gsm8k | `id`, `question`, `gold` (number as string), `solution` |
+| ifeval | `id`, `key`, `prompt`, `instruction_id_list`, `kwargs` |
+| boolq | `id`, `passage`, `question`, `gold` (bool) |
+| massive | `id`, `text`, `gold` (intent label) |
+
+**Splits** (`data/splits/<bench>.json`): `{"benchmark", "seed", "tuning_fraction", "n_total", "tuning": [ids],
+"heldout": [ids]}`. Created once by `prepare`; deterministic from the seed.
+
+**Per-item results** (baseline caches, `final_tuning.jsonl`, `final_heldout.jsonl`, the editor's
+`/work/evals/eval_<k>.jsonl`): at least `id`, `correct`, `gold`, plus `output`, `output_tokens`, `truncated`,
+`pred` for Qwen and option probabilities (e.g. `p_yes`) for d1.
+
+**`result.json`** (one per attempt): `baseline` / `edited` / `delta` for tuning and held-out, `paired.heldout`
+(`delta`, `paired_se`, `fixed`, `broken`), `submission` (edited tensors, the editor's note), `requests_used`,
+`agent_hours`, `flags`.
+
+**Forward requests** (what the editor sends; the full schema is in `TASK.md`, rendered from
+`sandbox/TASK_TURNS_TEMPLATE.md`). Handled by `EvalWorker.handle` in `wsbench/worker.py`. `ids` is optional (default: all tuning items), `activations` is
+optional, and `model` is `"edited"` or `"original"`:
+
+```json
+{"type": "evaluate", "ids": ["<tuning id>", "..."], "activations": {"...": "..."}, "note": "<label>"}
+{"type": "probe", "model": "edited", "inputs": ["..."], "capture": ["<module path>"], "positions": "all", "topk": 5, "note": "<label>"}
+```
+
+**Target interface** (`wsbench/targets.py`; `QwenMLX` and `D1Torch` implement it):
+
+| member | purpose |
+|---|---|
+| `kind` | `"qwen"` or `"d1"`; selects config keys such as `probe_max_inputs_<kind>` |
+| `set_overlay(overlay)` | load the edited tensors (a `{name: torch.Tensor}` dict) on top of the base weights |
+| `evaluate(bench, items, bcfg)` | score items, return per-item rows |
+| `probe(inputs, capture, out_path, ...)` | teacher-forced pass, save captured activations to `.npz` |
+| `item_activations(...)` | activations for evaluated items (for `evaluate` with `activations`) |
+
+---
+
+## Extending the project
+
+The harness is built so new work can reuse the sandbox, kernel, turn loop, budget, audit and logging. Keep the
+**existing protocol unchanged** so earlier results stay comparable: add new configs (`extends: default.yaml`),
+new files and new registry entries rather than changing shared defaults. Work on a branch.
+
+### Add a benchmark
+
+1. `wsbench/benchmarks.py`: write `_load_<name>()` returning item dicts with a unique `id`, and register it in
+   `LOADERS`. Add how the target sees an item (`qwen_user_message` or `d1_request`) and a scorer (`score_*`),
+   and extend `summarize` if it needs its own failure breakdown.
+2. `wsbench/prompts.py`: add entries to `GOAL`, `BENCH_NAME`, `ITEM_FORMAT`, `FAILURE_KINDS`, and to `protocol()`
+   if the target generates text.
+3. `configs/default.yaml` (or a new config): add `benchmarks.<name>: {target: ...}`.
+4. Run `wsbench prepare` then `wsbench baseline --bench <name>`, and check the rendered task text (below).
+
+### Add a target model
+
+1. `wsbench/targets.py`: a class with the interface above and a new `kind`; return it from `load_target`.
+2. Config: `targets.<name>` with `local_dir`, `hf_repo`, `edit_dtype` and `editable_patterns` (regexes of
+   editable tensor names; everything else is frozen); `budget.probe_max_inputs_<kind>` and
+   `full_eval_seconds_estimate.<kind>`.
+3. `wsbench/prompts.py`: `TARGET_LONG` (architecture description), `FROZEN`, `GLOBAL_KNOBS`, `SCOPE_EXAMPLE`.
+4. `wsbench/sandbox.py`: `SANDBOX_FILES` lists the non-weight files mounted into the sandbox (config,
+   tokenizer); the sandbox never gets model code.
+
+### Add an editor
+
+1. Config: `editors.<name>` with `cli: codex` or `cli: claude` and the model; for a local model add a `server`
+   block (see `qwen4`), which makes it a local editor with no network.
+2. `wsbench/cli.py`: add the name to `EDITORS`.
+3. Check with `wsbench editors` and `wsbench preflight --editor <name>`.
+
+### Add a new kind of task (e.g. weight forensics)
+
+Example: an editor explores a model's weights to infer **which languages it was trained on**. There is no
+benchmark score to improve, so the pieces map differently:
+
+| need | reuse | add |
+|---|---|---|
+| editor reads weights in a sandbox, writes code, keeps notes | sandbox, kernel (`load`, `NAMES`, `tok`), turn loop, handoffs, audit | — |
+| editor queries the model | `probe` (teacher-forced log-probs and activations on text it writes) | possibly a new request kind in `EvalWorker.handle` |
+| task description | `wsbench/prompts.py` render path | a new template next to `sandbox/TASK_TURNS_TEMPLATE.md` |
+| no weight edits needed | — | skip the overlay; score the editor's final answer instead |
+| ground truth (e.g. languages from the model card or training data) | — | keep it **outside** the sandbox and score `final_answer.md` against it |
+
+Suggested route: a new config (`configs/forensics.yaml`), a new template, a scoring function in the runner,
+and new request kinds only if `probe` is not enough. Check `TASK.md` rendering and run `selftest` after every
+change.
+
+### Checking changes without spending LLM usage
+
+```bash
+.venv/bin/wsbench selftest --bench boolq          # scripted editor through every tool
+.venv/bin/wsbench --config configs/<yours>.yaml editors
+.venv/bin/python -c "from wsbench.config import load_config; from wsbench import prompts; \
+print(prompts.render(load_config('configs/default.yaml'), 'gsm8k', 396, 'blocks'))"   # the editor's task text
+```
+
+---
+
+## Troubleshooting
+
+| symptom | cause / fix |
+|---|---|
+| `wsbench run` fails at "Docker daemon" | Start OrbStack. Sandbox memory must fit the Docker VM (`sandbox.memory`, default 6g of OrbStack's 8 GB). |
+| `--config` is ignored | It goes **before** the subcommand: `wsbench --config configs/thinking.yaml run ...`. |
+| The Mac sleeps and the run stalls | Wrap long commands in `caffeinate -i`. |
+| Terminal flooded with `MallocStackLogging` lines | Harmless macOS noise; append `2> >(grep -v MallocStackLogging >&2)`. |
+| Local editor can't connect | Start MLX-Serve with the model selected (port 11234, host 0.0.0.0), then `wsbench preflight --editor qwen4`. |
+| Editor idles or second-guesses itself near the end | It can reply `END SESSION`; otherwise stop the run and use `wsbench finalize ...` to score the staged edit. |
+| Run stopped by a usage limit | The harness waits and resumes cloud editors; re-running the same command continues the attempt. |
+| Memory keeps growing during evals | MLX's cache is capped at 2 GB and cleared after every request; restart the run if memory is still tight with a local editor. |
+| A policy flag looks wrong | Flags are for review. Read the cell in `turns/tNNNN/answer.md` and the rule in `wsbench/activity.py`; rebuild with `wsbench activity <run dir>`. |
+| Thinking-on GSM8K baseline is ~1% | Expected: greedy thinking makes the 0.8B model loop until the token cap; see `configs/thinking.yaml`. |
 
 ---
 
