@@ -360,6 +360,49 @@ def finalize_now(cfg, bench: str, editor: str, attempt: int, note: str = "") -> 
     return res
 
 
+def reopen_attempt(cfg, bench: str, editor: str, attempt: int) -> Path:
+    """Reopen a finished turns-scaffold attempt whose editor ended with no edit staged under the best_edit rule.
+
+    The scored result is moved (not deleted) to superseded_<time>/, and the attempt is set to continue at its last
+    turn: the editor's own conversation resumes (a handoff for a local editor) with the reminder it would have had
+    under the enforced rule, in the final phase (no forward passes). `wsbench run` with the same arguments then
+    continues it and scores the edit it stages."""
+    import shutil
+
+    from .turns import empty_submission_text
+
+    run_dir = run_dir_for(cfg, bench, editor, attempt)
+    st_path, ts_path = run_dir / "attempt_state.json", run_dir / "state.json"
+    if not (run_dir / "result.json").exists() or not ts_path.exists():
+        raise SystemExit(f"{run_dir} has no finished turns-scaffold attempt to reopen")
+    ts, st = json.loads(ts_path.read_text()), json.loads(st_path.read_text())
+    if cfg["turns"]["submission_rule"] != "best_edit":
+        raise SystemExit("reopen only applies under submission_rule: best_edit")
+    if list((run_dir / "workspace" / "edits").glob("*.safetensors")):
+        raise SystemExit(f"{run_dir} has an edit staged, so its submission already follows the best_edit rule")
+    dest = run_dir / f"superseded_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+    dest.mkdir()
+    for name in ("result.json", "final_tuning.jsonl", "final_heldout.jsonl", "final_answer.md", "final_checkpoint"):
+        if (run_dir / name).exists():
+            shutil.move(str(run_dir / name), str(dest / name))
+    sub = run_dir / "workspace" / ".wsb" / "submission.json"
+    if sub.exists():
+        shutil.move(str(sub), str(dest / "submission.json"))
+    interface = "tools" if S.is_local(cfg, editor) else "blocks"
+    ts.update(done=False, final_phase=True, final_turns=0, ended_early=False,
+              empty_submission_reminders=ts.get("empty_submission_reminders", 0) + 1,
+              reopen_message=empty_submission_text(interface))
+    write_json(ts_path, ts)
+    st.setdefault("reopened", []).append({"turn": ts["turn"], "time": datetime.now(timezone.utc).isoformat(),
+                                          "reason": "editor submitted no edit under the best_edit rule",
+                                          "superseded": dest.name})
+    write_json(st_path, st)
+    with open(run_dir / "tool_calls.jsonl", "a") as f:
+        f.write(json.dumps({"turn": ts["turn"], "t": time.time(), "kind": "reopened", "superseded": dest.name}) + "\n")
+    log(f"reopened {run_dir} at turn {ts['turn']}; the earlier result is kept in {dest.name}/")
+    return dest
+
+
 def _run_turns(cfg, bench, editor, attempt, model, base_ckpt, sp, run_dir, ws, worker, st, st_path, model_dir,
                container) -> dict:
     from .turns import TurnDriver
@@ -378,7 +421,12 @@ def _run_turns(cfg, bench, editor, attempt, model, base_ckpt, sp, run_dir, ws, w
             (ws / "TASK.md").write_text(fresh)
     drv = TurnDriver(cfg, bench, editor, run_dir, ws, worker, model_dir, container,
                      (ws / "TASK.md").read_text(), scripted=scripted)
-    if drv.st["turn"] or worker.state["used"]:
+    if drv.st.get("reopen_message"):
+        log("=" * 78)
+        log(f"REOPENED attempt at turn {drv.st['turn']} ({worker.state['used']}/{worker.limit} forward passes used): "
+            f"the editor is asked to stage its best edit; no forward passes remain for it.")
+        log("=" * 78)
+    elif drv.st["turn"] or worker.state["used"]:
         log("=" * 78)
         log(f"CONTINUING an unfinished attempt at turn {drv.st['turn']}: {worker.state['used']}/{worker.limit} forward "
             f"passes and {drv.st['runs']} Python runs used. It resumes with a handoff (fresh conversation, notebook "
@@ -581,6 +629,10 @@ def finalize(cfg, bench, editor, attempt, model, base_ckpt, sp, run_dir, ws, wor
     except Exception as e:  # noqa: BLE001
         flags.append(f"final checkpoint invalid ({e}); scoring original weights")
         overlay = {}
+    if not overlay and cfg["turns"]["submission_rule"] == "best_edit" and editor not in ("selftest", "scripted"):
+        flags.append("no edit submitted, against the best_edit rule (original weights scored)")
+    for r in st.get("reopened", []):
+        flags.append(f"reopened by the experimenter at turn {r['turn']} ({r['reason']})")
     log(f"final scoring ({len(overlay)} edited tensors): tuning + held-out")
     model.set_overlay(overlay)
     bcfg = cfg["benchmarks"][bench]

@@ -217,6 +217,19 @@ class LocalChat:
         self.pending = pending
 
 
+def empty_submission_text(interface: str) -> str:
+    """What the editor is told when it tries to end with nothing staged under the best_edit rule."""
+    no_action = "a tool call" if interface == "tools" else "a code block"
+    return (f"Nothing is staged in /work/edits, so ending now would submit the original weights. The submission rule "
+            f"does not allow that: submit the best edit you found, the candidate with the best measured paired gain "
+            f"(on items not used to choose it, if you measured it there), even if that gain is small, not "
+            f"statistically significant or negative, and even if you have doubts about it; say so in your final "
+            f"answer. The experimenters evaluate it either way. No forward passes remain for you now. Rebuild that "
+            f"edit with Python (load_original, save_edit) and check with edited() that it is staged; then reply "
+            f"without {no_action}, starting with END SESSION, followed by your final answer (what you changed, its "
+            f"measured gain and standard error, and the path that led to it).")
+
+
 class TurnDriver:
     def __init__(self, cfg: dict, bench: str, editor: str, run_dir: Path, ws: Path, worker, model_dir: Path,
                  container: str, task_text: str, scripted: list[str] | None = None):
@@ -491,6 +504,20 @@ class TurnDriver:
     def _edited(self) -> list[str]:
         return sorted(f.name[: -len(".safetensors")] for f in (self.ws / "edits").glob("*.safetensors"))
 
+    def needs_staged_edit(self) -> bool:
+        """True when the submission rule requires an edit but nothing is staged in /work/edits."""
+        return self.tc["submission_rule"] == "best_edit" and not self._edited()
+
+    def empty_submission_reminder(self, how: str = "") -> str:
+        """Refuse to end with nothing staged under the best_edit rule. The session moves to its final phase (no more
+        forward passes) and the editor is asked to stage the best edit it measured."""
+        self.st["empty_submission_reminders"] = self.st.get("empty_submission_reminders", 0) + 1
+        self.st["final_phase"], self.st["final_turns"] = True, 0  # full allowance of final turns to stage it
+        self._tool_log("rejected_empty_submission", reminder=self.st["empty_submission_reminders"])
+        log(f"  turn {self.st['turn']}: final answer with no edit staged; asking the editor to stage its best edit "
+            f"(reminder {self.st['empty_submission_reminders']})")
+        return how + empty_submission_text(self.interface)
+
     def final_instruction(self, why: str) -> str:
         rule = self.cfg["turns"]["submission_rule"]
         choose = ("stage exactly the best edit you found (the candidate with the best measured paired gain) in "
@@ -513,6 +540,11 @@ class TurnDriver:
                     f"(code to run in your kernel) and `forward` (a forward-pass request).")
         if not rep.kind:
             reply = rep.text
+            ending = ((self.tc.get("allow_early_exit") and re.match(r"[\s*#_>`]*END SESSION\b", reply, re.I))
+                      or self.st["final_phase"])
+            if (ending and self.needs_staged_edit()
+                    and self.st.get("empty_submission_reminders", 0) < tc.get("max_empty_submission_reminders", 2)):
+                return self.empty_submission_reminder()
             if self.tc.get("allow_early_exit") and re.match(r"[\s*#_>`]*END SESSION\b", reply, re.I):
                 log(f"  turn {self.st['turn']}: editor ended the session early "
                     f"({used}/{self.budget} forward passes used)")
@@ -629,6 +661,20 @@ class TurnDriver:
         self.worker.start_clock(self.st.get("wall_base", 0.0), t_session)
         if self.st["turn"] == 0:
             message = self.task_text
+        elif self.st.get("reopen_message"):
+            # Reopened by the experimenter (`wsbench reopen`): continue the editor's own conversation where it
+            # ended. The kernel is new, so its variables are lost; files in /work are kept. A local editor's
+            # conversation lives only in memory, so it gets a handoff instead.
+            kernel = "Your Python kernel was restarted, so its variables are lost; files in /work are kept."
+            note = self.st.pop("reopen_message")
+            if self.st["thread"] and not self.local:
+                log(f"reopened at turn {self.st['turn']}: continuing the editor's conversation {self.st['thread']}")
+                message = f"{note}\n\n{kernel}"
+            else:
+                log(f"reopened at turn {self.st['turn']} with a handoff (no saved conversation to continue)")
+                self.st["thread"], self.st["since_handoff"] = None, 0
+                self.st["handoffs"] += 1
+                message = self.handoff_message(note, kernel)
         elif resumed:
             # A restarted harness: fresh conversation and a fresh kernel (variables lost), notebook carried over.
             log(f"resuming at turn {self.st['turn']} with a handoff (fresh conversation, kernel restarted)")
