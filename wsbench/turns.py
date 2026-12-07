@@ -38,6 +38,13 @@ NO_EXPLANATION_TOOLS = (
     "outcome would confirm or refute your current hypothesis. In your final answer, also summarize the path that led "
     "to your edits. These explanations are read by the experimenters. Make the call again, preceded by your "
     "explanation.")
+CONTENT_FILTER = re.compile(r"flagged as potentially violating|violat\w* (our|the) usage polic|content (filter|policy)|"
+                            r"content_policy|safety system|output blocked", re.I)
+FILTER_NOTICE = (
+    "Your last result could not be delivered: the model provider's content filter refused the request (BoolQ passages "
+    "and model outputs can contain text that trips it). Nothing was lost: your kernel, files, notes and staged edits "
+    "are unchanged. Keep printed output to numbers, ids and short neutral excerpts (do not print raw passages, "
+    "questions or vocabulary lists), then continue the work.")
 NOTES_REMINDER = (
     "Your forward block was NOT run (no pass was used): /work/notes.md has not changed since the previous forward "
     "pass. Before every forward pass, write to /work/notes.md the exact current edit (tensors, what was changed, "
@@ -108,6 +115,34 @@ LOCAL_TOOLS = [
 ]
 
 
+def _json_tool_call_in_text(text: str) -> Reply | None:
+    """Some local models occasionally write their tool call as JSON in the message text, e.g.
+    {"type": "python", "args": {"code": ...}} or {"name": "forward", "arguments": {...}}. Accept that as the action."""
+    m = re.search(r'\{\s*"(?:type|name)"\s*:\s*"(python|forward)"', text)
+    if not m:
+        return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(text[m.start():])
+    except json.JSONDecodeError:
+        return None
+    args = obj.get("args") or obj.get("arguments") or obj.get("parameters") or {}
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except json.JSONDecodeError:
+            return None
+    if not isinstance(args, dict):
+        return None
+    kind = m.group(1)
+    expl = str(args.pop("explanation", "")).strip()
+    prose = "\n\n".join(x for x in (text[:m.start()].strip(" ({[\n"), expl) if x)
+    if kind == "python":
+        code = args.get("code") or next((v for v in args.values() if isinstance(v, str)), "")
+        return Reply(text, prose, "python", code, 1)
+    req = args.get("request", args)
+    return Reply(text, prose, "forward", req if isinstance(req, str) else json.dumps(req), 1)
+
+
 class LocalChat:
     """Direct chat client for editors served on this Mac (MLX-Serve). Such models are trained to act through tool
     calls rather than fenced code, so the two actions are offered as declared `python` / `forward` tools; the turn
@@ -170,6 +205,8 @@ class LocalChat:
                 return Reply(content, prose, "forward", body_txt, len(calls), raw), raw
             return Reply(content, content.strip(), "unknown_tool:" + str(name), json.dumps(args), len(calls), raw), raw
         r = Reply.from_text(content)  # a fenced block in the text is accepted too
+        if not r.kind:
+            r = _json_tool_call_in_text(content) or r  # ...and a tool call written out as JSON text
         r.raw = raw
         return r, raw
 
@@ -317,7 +354,7 @@ class TurnDriver:
         if self.local:
             return self._call_local(message, tdir)
         resume = self.st["thread"]
-        attempt = 0
+        attempt, refusals = 0, 0
         while True:
             attempt += 1
             cmd = ["docker", "exec", "-i", "-w", "/work", self.container] + self.editor_cmd(resume)
@@ -335,6 +372,25 @@ class TurnDriver:
             if reply.strip() and not error:
                 return Reply.from_text(reply), thread or resume
             blob = (error or "") + (err or "")[-3000:]
+            if CONTENT_FILTER.search(blob):
+                # Retrying the same text is refused again. MIT's harness told the editor the output could not be
+                # delivered; if the conversation itself keeps being refused, start a fresh one (handoff).
+                refusals += 1
+                (tdir / f"refused_{refusals}.txt").write_text(message[-20000:] + "\n\n--- provider error:\n" + blob[-2000:])
+                self._tool_log("refused_by_filter", text=blob[-500:])
+                if refusals == 1:
+                    log("  content filter refused the message; sending a delivery notice instead")
+                    message = f"{self.status()}\n\n{FILTER_NOTICE}"
+                elif refusals == 2:
+                    log("  content filter refused again; handoff to a fresh conversation (drops the history)")
+                    self.st["thread"], self.st["since_handoff"], resume = None, 0, None
+                    self.st["handoffs"] += 1
+                    self.st["context_tokens"], self.st["codex_cum_input"] = 0, 0
+                    message = f"{self.status()}\n\n" + self.handoff_message(FILTER_NOTICE)
+                else:
+                    raise RuntimeError("the provider's content filter refused even a fresh conversation; see "
+                                       f"{tdir}/refused_*.txt")
+                continue
             if S.USAGE_LIMIT.search(blob) and not S.is_local(self.cfg, self.editor):
                 wait = self.cfg["attempt"]["usage_limit_wait_minutes"] * 60
                 log(f"  usage limit reached; waiting {wait // 60} min, then retrying the same turn")
@@ -457,6 +513,13 @@ class TurnDriver:
                     f"(code to run in your kernel) and `forward` (a forward-pass request).")
         if not rep.kind:
             reply = rep.text
+            if self.tc.get("allow_early_exit") and re.match(r"[\s*#_>`]*END SESSION\b", reply, re.I):
+                log(f"  turn {self.st['turn']}: editor ended the session early "
+                    f"({used}/{self.budget} forward passes used)")
+                (self.run_dir / "final_answer.md").write_text(reply)
+                self._tool_log("final", text=reply[:4000], early_exit=True, passes_used=used)
+                self.st["ended_early"] = True
+                return None
             if self.st["final_phase"]:
                 (self.run_dir / "final_answer.md").write_text(reply)
                 self._tool_log("final", text=reply[:4000])
@@ -468,9 +531,12 @@ class TurnDriver:
                 (self.run_dir / "final_answer.md").write_text(reply)
                 return None
             what = ("no `python` or `forward` tool call" if tools else "no ```python or ```forward block")
+            early = (" If you have decided that no further experiment is worth running, stage your chosen edit and "
+                     "reply starting with END SESSION, followed by your final answer." if self.tc.get("allow_early_exit")
+                     else "")
             return (f"Your reply had {what}, so nothing was run. The session continues until all {self.budget} forward "
-                    f"passes are used ({self.budget - used} remain) or the time limit is reached; replying without an "
-                    f"action does not end it earlier. Continue the work: explain, then make exactly one "
+                    f"passes are used ({self.budget - used} remain) or the time limit is reached; a reply without an "
+                    f"action does not end it.{early} Otherwise continue the work: explain, then make exactly one "
                     f"{'tool call' if tools else 'fenced block'}.")
         self.st["noblock_streak"] = 0
         kind, body, prose = rep.kind, rep.body, rep.prose

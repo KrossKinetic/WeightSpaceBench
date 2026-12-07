@@ -41,6 +41,9 @@ class QwenMLX:
         import mlx_lm
 
         self.mx = mx
+        # MLX keeps freed GPU buffers for reuse and, by default, never returns them to macOS. Per-item activation
+        # captures (a new buffer size per item) grew this cache to tens of GB, so cap it and clear it after each request.
+        mx.set_cache_limit(2 * 1024 ** 3)
         self.model, self.tok = mlx_lm.load(str(model_dir))
         self.base: dict[str, Any] = {}
         for f in sorted(Path(model_dir).glob("*.safetensors")):
@@ -70,6 +73,17 @@ class QwenMLX:
                                             enable_thinking=thinking, tokenize=False)
         return self.tok.encode(text, add_special_tokens=False)
 
+    @staticmethod
+    def _decoding(bcfg: dict, max_new: int) -> dict:
+        """Greedy decoding, optionally with a presence penalty over the whole generated text (OpenAI/vLLM semantics:
+        every token already generated loses `presence_penalty` logits). Qwen recommends 1.5 for thinking mode, where
+        Qwen3.5-0.8B otherwise tends to loop; still deterministic, so paired evaluations stay exact."""
+        pen = float(bcfg.get("presence_penalty") or 0)
+        if not pen:
+            return {}
+        from mlx_lm.sample_utils import make_presence_penalty
+        return {"logits_processors": [make_presence_penalty(pen, context_size=max_new)]}
+
     def evaluate(self, bench: str, items: list[dict], bcfg: dict, progress=None) -> list[dict]:
         import mlx_lm
 
@@ -78,7 +92,8 @@ class QwenMLX:
         for start in range(0, len(items), bs):
             chunk = items[start:start + bs]
             prompts = [self._prompt_ids(B.qwen_user_message(bench, it), thinking) for it in chunk]
-            r = mlx_lm.batch_generate(self.model, self.tok, prompts, max_tokens=max_new, return_token_ids=True)
+            r = mlx_lm.batch_generate(self.model, self.tok, prompts, max_tokens=max_new, return_token_ids=True,
+                                      **self._decoding(bcfg, max_new))
             for it, text, ids in zip(chunk, r.texts, r.token_ids):
                 ids = list(ids)
                 eos = set(self.tok.eos_token_ids)
@@ -95,6 +110,7 @@ class QwenMLX:
                 rows.append(row)
             if progress:
                 progress(len(rows), len(items))
+        self.mx.clear_cache()
         return rows
 
     # ----------------------------------------------------------------- probes
@@ -208,6 +224,7 @@ class QwenMLX:
                         arrays[f"{i}|{tag}|{slot}"] = a.astype(np.float16)
         finally:
             self._unpatch(patched)
+            mx.clear_cache()
         np.savez_compressed(out_path, **arrays)
         return {"results": results, "activations_file": str(out_path),
                 "activation_keys_format": f"'<i>|token_logprobs' [n_tokens-1] (log-prob of each next token), "
@@ -259,8 +276,11 @@ class QwenMLX:
                     out.setdefault(f"answer_mean|{name}", []).append(mean.astype(np.float16))
                 if progress and (n + 1) % 50 == 0:
                     progress(n + 1, len(items))
+                if (n + 1) % 16 == 0:
+                    mx.clear_cache()
         finally:
             self._unpatch(patched)
+            mx.clear_cache()
         return {k: np.stack(v) for k, v in out.items()}
 
 
@@ -308,6 +328,7 @@ class D1Torch:
                 rows.append(row)
             if progress:
                 progress(len(rows), len(items))
+        _release_mps()
         return rows
 
     # ----------------------------------------------------------------- capture machinery
@@ -389,6 +410,7 @@ class D1Torch:
                     r = self._reduce(a, positions, markers)
                     if r is not None:
                         arrays[f"{i}|{tag}|{slot}"] = r.astype(np.float16)
+        _release_mps()
         if arrays:
             np.savez_compressed(out_path, **arrays)
         return {"results": results, "activations_file": str(out_path) if arrays else None,
@@ -409,7 +431,14 @@ class D1Torch:
                 out[f"markers|{m}"].append(a[markers].astype(np.float16))
             if progress and (i + 1) % 100 == 0:
                 progress(i + 1, len(items))
+        _release_mps()
         return {k: np.stack(v) for k, v in out.items()}
+
+
+def _release_mps() -> None:
+    """Give PyTorch's cached MPS buffers back to macOS (same idea as MLX's clear_cache)."""
+    if torch.backends.mps.is_available():
+        torch.mps.empty_cache()
 
 
 def load_target(cfg: dict, target: str):

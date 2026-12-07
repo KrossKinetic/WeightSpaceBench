@@ -68,15 +68,26 @@ FAILURE_KINDS = {
     "massive": "which intents are confused with which (the evaluate summary lists the top confusions)."}
 
 
+def decoding_text(bcfg: dict) -> str:
+    """How the target decodes (thinking-off default: plain "greedy decoding", wording unchanged)."""
+    pen = bcfg.get("presence_penalty")
+    s = (f"greedy decoding with a presence penalty of {pen:g} (every token already generated loses {pen:g} logits)"
+         if pen else "greedy decoding")
+    if bcfg.get("enable_thinking"):
+        s = ("only the text after </think> is graded (a response still thinking at the limit has no answer); " + s)
+    return s
+
+
 def protocol(bench: str, bcfg: dict) -> str:
     think = "on" if bcfg.get("enable_thinking") else "off"
+    dec = decoding_text(bcfg)
     if bench == "gsm8k":
         return (f"the chat template with thinking {think}; the user message is the problem, a newline and \"Please "
-                f"reason step by step, and put your final answer within \\boxed{{}}.\"; greedy decoding with at most "
+                f"reason step by step, and put your final answer within \\boxed{{}}.\"; {dec} with at most "
                 f"{bcfg['max_new_tokens']:,} new tokens (an answer cut off at the limit is graded as it stands); the "
                 f"last \\boxed{{}} answer (else the last number in the response) is compared with the reference number.")
     if bench == "ifeval":
-        return (f"the chat template with thinking {think}; the user message is the prompt itself; greedy decoding with "
+        return (f"the chat template with thinking {think}; the user message is the prompt itself; {dec} with "
                 f"at most {bcfg['max_new_tokens']:,} new tokens; a response counts as correct only if it follows every "
                 f"instruction in its prompt, as checked by the official IFEval rule-based checkers (prompt-level strict "
                 f"accuracy).")
@@ -163,7 +174,9 @@ def render(cfg: dict, bench: str, n_tuning: int, interface: str = "blocks") -> s
             'tokens ("mean") or at every token ("all"). "encoder.layers.N" captures the residual stream entering '
             '("in") and leaving ("out") trunk block N.') if d1 else (
             'Inputs are raw strings, or {"prompt": "<user message>", "completion": "<assistant text>"} (the chat '
-            'template is applied with thinking off and the completion tokens are scored). You get each input\'s summed '
+            'template is applied with ' + ('thinking on, as in the evaluation, unless the input sets "enable_thinking": false, '
+            'and the completion tokens are scored).' if bcfg.get("enable_thinking") else
+            'thinking off and the completion tokens are scored).') + ' You get each input\'s summed '
             'and mean log-probability; every token\'s log-probability, its top-k next tokens, and each captured '
             'module\'s input ("in") and output ("out") at every token ("all"), the last token ("last") or averaged '
             'over the scored tokens ("mean") are saved to /work/probes/probe_<k>.npz (at most '
@@ -171,10 +184,16 @@ def render(cfg: dict, bench: str, n_tuning: int, interface: str = "blocks") -> s
             'Module paths are names such as "model.language_model.layers.7" (its output is the residual stream after '
             'block 7) or "model.language_model.layers.7.mlp.down_proj" (its input is the 3,584 MLP neurons).'),
         eval_time=("15-30 seconds (about 30 seconds more with activations)" if d1 else
-                   "3-5 minutes (about a minute more with activations)"),
+                   (f"{round(b['full_eval_seconds_estimate']['qwen'] / 60)} minutes with thinking on (a few "
+                    "minutes more with activations)" if bcfg.get("enable_thinking") else
+                    "3-5 minutes (about a minute more with activations)")),
         failure_kinds=FAILURE_KINDS[bench],
         se_example=f"{se_all:.1f} points on all {n_tuning} tuning items, {se_q:.1f} on a quarter of them",
-        hours=f"{cfg['attempt']['timeout_hours']:g}", submission_rule=submission, **INTERFACE[interface])
+        hours=f"{cfg['attempt']['timeout_hours']:g}", submission_rule=submission,
+        early_exit=(", unless you end it earlier: once you are confident that no further experiment is worth "
+                    "running, stage your chosen edit and reply without " + INTERFACE[interface]['an_action'] +
+                    ", starting with END SESSION, followed by your final answer") if tc.get("allow_early_exit") else "",
+        **INTERFACE[interface])
     text = (SANDBOX / "TASK_TURNS_TEMPLATE.md").read_text()
     text = re.sub(r"<!--.*?-->\s*", "", text, flags=re.S)
     return text.format(**fields).strip() + "\n"

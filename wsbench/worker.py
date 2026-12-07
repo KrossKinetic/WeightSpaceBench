@@ -249,6 +249,10 @@ class EvalWorker:
         allowed = ("markers", "mean", "all") if tgt == "d1" else ("all", "last", "mean")
         if positions not in allowed:
             raise ValueError(f'"positions" must be one of {allowed}')
+        if tgt == "qwen":  # chat-template inputs use the evaluation's thinking setting unless they set their own
+            think = bool(self.bcfg.get("enable_thinking", False))
+            inputs = [{**x, "enable_thinking": x.get("enable_thinking", think)} if isinstance(x, dict) else x
+                      for x in inputs]
         self.target.set_overlay(overlay if which == "edited" else {})
         out = self.ws / "probes" / f"probe_{k:03d}.npz"
         res = self.target.probe(inputs, capture, out, topk=int(req.get("topk", 5)), positions=positions,

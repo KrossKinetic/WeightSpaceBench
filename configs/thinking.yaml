@@ -1,0 +1,23 @@
+# Thinking-on variant for the Qwen target: same protocol as default.yaml, but Qwen3.5-0.8B answers GSM8K/IFEval
+# with thinking on and at most 4,096 new tokens (an answer still inside <think> at the cap has no final answer
+# and is graded wrong). Splits are shared with default.yaml; baselines, runs and results get their own folders.
+extends: default.yaml
+
+benchmarks:
+  gsm8k:
+    enable_thinking: true
+    max_new_tokens: 4096
+  ifeval:
+    enable_thinking: true
+    max_new_tokens: 4096
+
+paths:
+  cache: data/cache_thinking     # thinking-on baselines (default.yaml's thinking-off ones stay in data/cache)
+  runs: runs_thinking
+  results: results_thinking
+
+budget:
+  full_eval_seconds_estimate: {qwen: 1100}   # measured: 396 tuning items in 1,093 s (baseline, greedy, 4,096 cap)
+
+attempt:
+  timeout_hours: 16              # full evals take several times longer than with thinking off

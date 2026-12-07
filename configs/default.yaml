@@ -82,6 +82,18 @@ editors:
       wire_api: responses                    # MLX-Serve implements /v1/responses
       context_window: 524288                 # MLX-Serve ctx_size for this model
       stream_idle_timeout_ms: 1800000        # long thinking turns on local hardware
+  # Local editor: Qwen4 35B-A3B (MoE, 6-bit oQ6e, MTP) served by MLX-Serve; same direct client and tools as Inkling.
+  qwen4:
+    cli: codex
+    model: mlx-community/Qwen4-35B-A3B-oQ6e-mtp
+    reasoning_effort: xhigh
+    disable_subagents: true
+    server:
+      host_url: http://127.0.0.1:11234
+      port: 11234
+      wire_api: responses
+      context_window: 524288                 # MLX-Serve ctx_size for this model
+      stream_idle_timeout_ms: 1800000
 
 attempt:
   # "turns": the MIT CSAIL Exp 8 design (one block per turn, persistent kernel, explanations, handoffs, runs until
@@ -129,6 +141,8 @@ turns:
   max_rejections_in_a_row: 2   # an unexplained block is returned unrun at most this many times in a row
   require_notes_before_forward: true   # a forward block is returned once if notes.md did not change since the last pass
   submission_rule: best_edit   # MIT notice 003: submit the best measured edit; "may_keep_original" allows no edit
+  allow_early_exit: true       # the editor may end before the budget is spent by replying "END SESSION ..."
+                               # (MIT ran every session to the full budget; editors here could idle instead)
   max_noblock_in_a_row: 8      # safety (not in MIT): end the session after this many replies without a block
   max_final_turns: 6           # turns allowed for the final choice after the budget / time is used up
   max_turns: 1000

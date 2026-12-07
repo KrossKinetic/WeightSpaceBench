@@ -1,9 +1,41 @@
-.venv/
+# --- Secrets and logins (never commit) ---
+.env
+.env.*
+!.env.example
+auth.json
+.claude.json
+.credentials.json
+*.pem
+*.key
+.claude/settings.local.json
+
+# --- Local models, data and generated outputs (large, machine-specific) ---
 models/
 models_sandbox/
 data/
+*.safetensors
+*.npz
+
+# Every run folder (runs/, runs_thinking/, runs_budget50/, ...). They hold full transcripts and each sandbox's
+# agent_home/, which contains the editor CLIs' saved logins.
 runs/
+runs_*/
+agent_home/
+# Generated result tables (results/, results_thinking/, ...); rebuild with `wsbench report`.
+results/
+results_*/
+
+# --- Python / tooling ---
+.venv/
 __pycache__/
 *.pyc
-.env
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.log
+
+# --- OS / editors ---
 .DS_Store
+.vscode/
+.idea/

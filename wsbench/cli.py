@@ -18,7 +18,7 @@ import sys
 from . import benchmarks as B
 from .config import load_config
 
-EDITORS = ["claude", "codex", "inkling"]
+EDITORS = ["claude", "codex", "inkling", "qwen4"]
 
 
 def main(argv=None) -> None:
@@ -51,13 +51,20 @@ def main(argv=None) -> None:
     pf.add_argument("--editor", nargs="*", default=EDITORS, choices=EDITORS)
     act = sub.add_parser("activity", help="(re)build ACTIVITY.md for run directories (default: all runs)")
     act.add_argument("run_dirs", nargs="*")
+    fz = sub.add_parser("finalize", help="score an unfinished attempt's staged edits without further editor turns")
+    fz.add_argument("--bench", required=True, choices=B.BENCHMARKS)
+    fz.add_argument("--editor", required=True, choices=EDITORS)
+    fz.add_argument("--attempt", type=int, required=True)
+    fz.add_argument("--model")
+    fz.add_argument("--effort")
+    fz.add_argument("--note", default="")
     sub.add_parser("report")
     a = ap.parse_args(argv)
     cfg = load_config(a.config)
     _load_dotenv()
     from . import runner as R
 
-    if a.cmd == "run":
+    if a.cmd in ("run", "finalize"):
         R.set_editor_overrides(cfg, a.editor, a.model, a.effort)
     if a.cmd == "grid":
         for ed in EDITORS:
@@ -67,7 +74,7 @@ def main(argv=None) -> None:
             s = R.editor_settings(cfg, ed)
             served = f" served by {s['served_by']}" if s.get("served_by") else ""
             print(f"editor {ed}: {s['cli']} CLI, model={s['model']} effort={s['effort']}{served} "
-                  f"-> runs/<bench>/{R.editor_label(cfg, ed)}/")
+                  f"-> {str(cfg['paths']['runs']).rstrip('/').split('/')[-1]}/<bench>/{R.editor_label(cfg, ed)}/")
     if a.cmd == "editors":
         from . import sandbox as S
 
@@ -92,6 +99,11 @@ def main(argv=None) -> None:
             s_ = json.loads(path.read_text())
             print(f"{bench}: {len(s_['tuning'])} tuning / {len(s_['heldout'])} held-out (seed {s_['seed']})")
         B.load_massive_labels(cfg)
+        return
+
+    if a.cmd == "finalize":
+        res = R.finalize_now(cfg, a.bench, a.editor, a.attempt, a.note)
+        print(json.dumps({k: res.get(k) for k in ("baseline", "edited", "delta", "requests_used", "flags")}, indent=1))
         return
 
     if a.cmd == "activity":

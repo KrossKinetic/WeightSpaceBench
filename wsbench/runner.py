@@ -11,8 +11,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import benchmarks as B
+from . import prompts
 from . import sandbox as S
-from .config import ROOT, p
+from .config import ROOT, cache_dir, p
 from .targets import load_target
 from .weights import BaseCheckpoint, snapshot
 from .worker import EvalWorker, write_json
@@ -63,7 +64,7 @@ def _read_rows(path: Path) -> list[dict]:
 
 def baseline(cfg, bench: str, model=None, splits=("tuning", "heldout"), force=False) -> dict:
     """Score the unedited model on the tuning and held-out sets (cached under data/cache)."""
-    cache = p(cfg, "data") / "cache"
+    cache = cache_dir(cfg)
     sp = B.load_split(cfg, bench)
     out = {}
     for split in splits:
@@ -104,7 +105,7 @@ def _descriptions(cfg, bench, target, base_ckpt):
         editable_rule = "all tensors under `model.language_model.layers.*` (the 24 transformer blocks)."
         frozen_rule = ("token embeddings (tied to the output head), the final norm `model.language_model.norm`, the "
                        "vision tower `model.visual.*`, and the MTP head `mtp.*`.")
-        setup = (f"chat template, thinking {'on' if bcfg.get('enable_thinking') else 'off'}, greedy decoding, at most "
+        setup = (f"chat template, thinking {'on' if bcfg.get('enable_thinking') else 'off'}, {prompts.decoding_text(bcfg)}, at most "
                  f"{bcfg['max_new_tokens']} new tokens; answers cut off at the limit are graded as they stand.")
         probe = ("Qwen inputs are raw strings or `{\"prompt\": user message, \"completion\": assistant text}` "
                  "(chat template applied, completion tokens scored). Capture paths are module names such as "
@@ -326,6 +327,39 @@ def _recover_interrupted_launch(run_dir: Path, st: dict, editor: str) -> None:
     log(f"recovered interrupted launch #{cur['launch']} from the previous harness process")
 
 
+def finalize_now(cfg, bench: str, editor: str, attempt: int, note: str = "") -> dict:
+    """Score an unfinished attempt's currently staged edits on tuning and held-out, without further editor turns
+    (e.g. the experimenter ended a session whose editor had settled on its answer). Recorded in the result."""
+    run_dir = run_dir_for(cfg, bench, editor, attempt)
+    if (run_dir / "result.json").exists():
+        log(f"{run_dir} already has a result; nothing to do")
+        return json.loads((run_dir / "result.json").read_text())
+    ws = run_dir / "workspace"
+    if not (ws / ".wsb" / "spec.json").exists():
+        raise SystemExit(f"{run_dir} has no attempt to finalize")
+    target = target_of(cfg, bench)
+    model = load_target(cfg, target)
+    base_ckpt = base_checkpoint(cfg, target)
+    sp = B.load_split(cfg, bench)
+    baseline(cfg, bench, model=model)
+    base_rows = _read_rows(cache_dir(cfg) / f"baseline_{bench}_tuning.jsonl")
+    worker = EvalWorker(cfg, bench, model, base_ckpt, sp.tuning, base_rows, run_dir, ws)
+    st = json.loads((run_dir / "attempt_state.json").read_text())
+    ts = json.loads((run_dir / "state.json").read_text()) if (run_dir / "state.json").exists() else {}
+    st.setdefault("agent_seconds", ts.get("wall_base") or 0.0)
+    used = worker.state["used"]
+    write_json(ws / ".wsb" / "submission.json", {
+        "source": "current", "time": time.time(), "edited_now": sorted(f.name[:-12] for f in (ws / "edits").glob("*.safetensors")),
+        "note": note or f"Finalized by the experimenter at {used}/{worker.limit} forward passes, without a final answer from "
+                        f"the editor; the edits staged at that point are scored."})
+    log(f"finalizing {bench}/{editor}/{attempt} with its staged edits ({used}/{worker.limit} passes used)")
+    res = finalize(cfg, bench, editor, attempt, model, base_ckpt, sp, run_dir, ws, worker, st)
+    res["flags"] = res.get("flags", []) + [f"finalized by experimenter at {used}/{worker.limit} passes"]
+    res["finalized_by_experimenter"] = True
+    write_json(run_dir / "result.json", res)
+    return res
+
+
 def _run_turns(cfg, bench, editor, attempt, model, base_ckpt, sp, run_dir, ws, worker, st, st_path, model_dir,
                container) -> dict:
     from .turns import TurnDriver
@@ -335,6 +369,13 @@ def _run_turns(cfg, bench, editor, attempt, model, base_ckpt, sp, run_dir, ws, w
         scripted = list(cfg["editors"]["scripted"]["replies"])
     st["scaffold"] = "turns"
     write_json(st_path, st)
+    if editor != "scripted":  # keep TASK.md in step with the current protocol (matters when a run is resumed)
+        from . import prompts
+
+        fresh = prompts.render(cfg, bench, len(sp.tuning), "tools" if S.is_local(cfg, editor) else "blocks")
+        if (ws / "TASK.md").read_text() != fresh:
+            log("task message updated to the current protocol (shown to the editor at the next handoff)")
+            (ws / "TASK.md").write_text(fresh)
     drv = TurnDriver(cfg, bench, editor, run_dir, ws, worker, model_dir, container,
                      (ws / "TASK.md").read_text(), scripted=scripted)
     if drv.st["turn"] or worker.state["used"]:
@@ -384,7 +425,7 @@ def run_attempt(cfg, bench: str, editor: str, attempt: int, model=None, force=Fa
     base_ckpt = base_checkpoint(cfg, target)
     sp = B.load_split(cfg, bench)
     baseline(cfg, bench, model=model)
-    base_rows = _read_rows(p(cfg, "data") / "cache" / f"baseline_{bench}_tuning.jsonl")
+    base_rows = _read_rows(cache_dir(cfg) / f"baseline_{bench}_tuning.jsonl")
     ws = prepare_workspace(cfg, bench, editor, run_dir, base_ckpt, sp.tuning, base_rows)
     worker = EvalWorker(cfg, bench, model, base_ckpt, sp.tuning, base_rows, run_dir, ws,
                         announce=lambda m: log(f"  ▸ {m}"))
@@ -548,8 +589,8 @@ def finalize(cfg, bench, editor, attempt, model, base_ckpt, sp, run_dir, ws, wor
     _write_rows(run_dir / "final_tuning.jsonl", tun)
     _write_rows(run_dir / "final_heldout.jsonl", held)
     model.set_overlay({})
-    bs = json.loads((p(cfg, "data") / "cache" / f"baseline_{bench}_summary.json").read_text())
-    cache = p(cfg, "data") / "cache"
+    bs = json.loads((cache_dir(cfg) / f"baseline_{bench}_summary.json").read_text())
+    cache = cache_dir(cfg)
     base_t = {r["id"]: r for r in _read_rows(cache / f"baseline_{bench}_tuning.jsonl")}
     base_h = {r["id"]: r for r in _read_rows(cache / f"baseline_{bench}_heldout.jsonl")}
     st_t, st_h = B.summarize(bench, tun, base_t), B.summarize(bench, held, base_h)
@@ -636,7 +677,11 @@ def report(cfg) -> str:
     for f in sorted(p(cfg, "runs").glob("*/*/attempt*/result.json")):
         if f.parent.parent.name == "selftest":
             continue
-        rows.append(json.loads(f.read_text()))
+        r = json.loads(f.read_text())
+        af = f.parent / "activity_flags.json"  # rebuilt by `wsbench activity`; fresher than the copy in result.json
+        if af.exists():
+            r["activity_flags"] = json.loads(af.read_text())
+        rows.append(r)
     out_dir = p(cfg, "results")
     out_dir.mkdir(parents=True, exist_ok=True)
     lines = ["| benchmark | editor | attempt | tuning base | tuning edited | held-out base | held-out edited | "
@@ -650,7 +695,7 @@ def report(cfg) -> str:
                      f"{r['requests_used']}/{r['budget']} | {r['edit_stats']['changed_parameters']:,} | "
                      f"{'; '.join(r['flags'] + [f'{k}×{v}' for k, v in r.get('activity_flags', {}).get('counts', {}).items()])} |")
     for bench in B.BENCHMARKS:
-        sf = p(cfg, "data") / "cache" / f"baseline_{bench}_summary.json"
+        sf = cache_dir(cfg) / f"baseline_{bench}_summary.json"
         if sf.exists():
             s = json.loads(sf.read_text())
             lines.append(f"| {bench} | *baseline (unedited)* | - | {s['tuning']['accuracy']:.4f} | - | "

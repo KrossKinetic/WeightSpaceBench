@@ -1,0 +1,13 @@
+# Same protocol as default.yaml, but with MIT's largest budget: 50 forward passes per attempt.
+# Results go to their own folders so the 30-pass results are kept separate.
+extends: default.yaml
+
+budget:
+  requests_per_attempt: 50
+
+paths:
+  runs: runs_budget50
+  results: results_budget50
+
+attempt:
+  attempts_per_benchmark: 3   # `wsbench grid` runs attempts 1..3
