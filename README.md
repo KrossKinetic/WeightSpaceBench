@@ -113,7 +113,10 @@ Run from the repository root. Each step has a **check** with the expected result
    is never modified. Only in-scope tensors are editable (see below).
 4. **End.** The session runs until the budget is used or the time limit passes. The editor may also end early
    by replying `END SESSION`. It then makes its final choice; by default the **best measured edit** is
-   submitted (MIT notice 003). The harness scores it on tuning **and held-out** and writes `result.json`.
+   submitted (MIT notice 003). Under that rule a final answer with nothing staged is refused (up to
+   `turns.max_empty_submission_reminders` times) and the editor is told to stage its best edit; if it still
+   stages nothing, the original weights are scored and the result is flagged. The harness scores the submission
+   on tuning **and held-out** and writes `result.json`.
 
 ### The `turns` scaffold (default) — after MIT CSAIL Exp 8
 
@@ -266,6 +269,11 @@ Check readiness (generates nothing):
 
 # score an unfinished attempt's staged edits without more editor turns
 .venv/bin/wsbench finalize --bench gsm8k --editor claude --effort high --attempt 1
+
+# reopen a finished attempt whose editor submitted no edit (best_edit rule): the old result moves to
+# superseded_<time>/, then the same `run` command continues the editor's conversation at its last turn
+.venv/bin/wsbench reopen --bench boolq --editor claude --effort high --attempt 2
+.venv/bin/wsbench run --bench boolq --editor claude --effort high --attempt 2
 
 # rebuild audits and the results table
 .venv/bin/wsbench activity

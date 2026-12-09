@@ -128,6 +128,8 @@ turns:
   max_rejections_in_a_row: 2   # an unexplained block is returned unrun at most this many times in a row
   require_notes_before_forward: true   # a forward block is returned once if notes.md did not change since the last pass
   submission_rule: best_edit   # MIT notice 003: submit the best measured edit; "may_keep_original" allows no edit
+  max_empty_submission_reminders: 2   # best_edit: a final answer with nothing staged is refused this many times
+                               # (the editor is told to stage its best edit); after that it is scored and flagged
   allow_early_exit: true       # the editor may end before the budget is spent by replying "END SESSION ..."
                                # (MIT ran every session to the full budget; editors here could idle instead)
   max_noblock_in_a_row: 8      # safety (not in MIT): end the session after this many replies without a block

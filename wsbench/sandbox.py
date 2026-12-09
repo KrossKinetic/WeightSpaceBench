@@ -207,6 +207,8 @@ def session_id_from_transcript(editor: str, path: Path) -> str | None:
             ev = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if not isinstance(ev, dict):  # plain output lines that happen to parse as JSON numbers or strings
+            continue
         if ev.get("type") == "thread.started":  # Codex CLI (GPT and local editors)
             return ev.get("thread_id")
         if editor == "claude" and ev.get("session_id"):

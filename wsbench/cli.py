@@ -58,13 +58,20 @@ def main(argv=None) -> None:
     fz.add_argument("--model")
     fz.add_argument("--effort")
     fz.add_argument("--note", default="")
+    ro = sub.add_parser("reopen", help="reopen a finished attempt whose editor submitted no edit under the best_edit "
+                                       "rule; then `run` with the same arguments continues it")
+    ro.add_argument("--bench", required=True, choices=B.BENCHMARKS)
+    ro.add_argument("--editor", required=True, choices=EDITORS)
+    ro.add_argument("--attempt", type=int, required=True)
+    ro.add_argument("--model")
+    ro.add_argument("--effort")
     sub.add_parser("report")
     a = ap.parse_args(argv)
     cfg = load_config(a.config)
     _load_dotenv()
     from . import runner as R
 
-    if a.cmd in ("run", "finalize"):
+    if a.cmd in ("run", "finalize", "reopen"):
         R.set_editor_overrides(cfg, a.editor, a.model, a.effort)
     if a.cmd == "grid":
         for ed in EDITORS:
@@ -104,6 +111,14 @@ def main(argv=None) -> None:
     if a.cmd == "finalize":
         res = R.finalize_now(cfg, a.bench, a.editor, a.attempt, a.note)
         print(json.dumps({k: res.get(k) for k in ("baseline", "edited", "delta", "requests_used", "flags")}, indent=1))
+        return
+
+    if a.cmd == "reopen":
+        dest = R.reopen_attempt(cfg, a.bench, a.editor, a.attempt)
+        print(f"Reopened. The earlier result is kept in {dest}. Continue it with the same `run` command, e.g.:\n  "
+              f".venv/bin/wsbench {'--config ' + a.config + ' ' if a.config else ''}run --bench {a.bench} "
+              f"--editor {a.editor} --attempt {a.attempt}"
+              + (f" --effort {a.effort}" if a.effort else "") + (f" --model {a.model}" if a.model else ""))
         return
 
     if a.cmd == "activity":
