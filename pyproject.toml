@@ -23,6 +23,16 @@ dependencies = [
   "accelerate",
 ]
 
+[project.optional-dependencies]
+part1 = [
+  "pykakasi",
+  "jieba",
+  "pypinyin",
+  "zhconv",
+  "scipy",
+  "scikit-learn",
+]
+
 [project.scripts]
 wsbench = "wsbench.cli:main"
 
