@@ -1,0 +1,7 @@
+# WeightSpaceBench Part 1 sandbox: extends wsbench-sandbox with scientific analysis libraries
+# used in MIT Exp 3 (scikit-learn, sympy, networkx). Leaves Part 2's image untouched.
+FROM wsbench-sandbox:latest
+
+USER root
+RUN pip install --no-cache-dir scikit-learn sympy networkx
+USER agent

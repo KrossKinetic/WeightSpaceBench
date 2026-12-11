@@ -11,10 +11,13 @@ auth.json
 
 # --- Local models, data and generated outputs (large, machine-specific) ---
 models/
+models_*/
 models_sandbox/
 data/
+data_*/
 *.safetensors
 *.npz
+*.pt
 
 # Every run folder (runs/, runs_thinking/, runs_budget50/, ...). They hold full transcripts and each sandbox's
 # agent_home/, which contains the editor CLIs' saved logins.

@@ -22,6 +22,19 @@ EDITORS = ["claude", "codex", "qwen4"]
 
 
 def main(argv=None) -> None:
+    _load_dotenv()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    # Delegate `wsbench [--config X] part1 ...` cleanly without altering any Part 2 subcommands.
+    cfg_override = None
+    scan = list(raw_argv)
+    if len(scan) >= 2 and scan[0] == "--config":
+        cfg_override, scan = scan[1], scan[2:]
+    if scan and scan[0] == "part1":
+        from .part1.cli import main as part1_main
+
+        part1_main(scan[1:], config_path=cfg_override)
+        return
+
     ap = argparse.ArgumentParser(prog="wsbench")
     ap.add_argument("--config", default=None)
     sub = ap.add_subparsers(dest="cmd", required=True)
