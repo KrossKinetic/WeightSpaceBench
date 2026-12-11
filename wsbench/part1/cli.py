@@ -84,6 +84,7 @@ def main(argv: list[str] | None = None, config_path: str | None = None) -> None:
     au.add_argument("run_dirs", nargs="*")
 
     sub.add_parser("report", help="score all Part 1 runs and write results_part1/results.md + CSV + audit checklist")
+    sub.add_parser("figures", help="generate publication-ready figures (PNG/PDF), LaTeX/MD tables, and reasoning audit")
 
     a = ap.parse_args(argv)
     cfg = _load_part1_cfg(a.config)
@@ -290,6 +291,14 @@ def main(argv: list[str] | None = None, config_path: str | None = None) -> None:
 
         md = build_report(cfg)
         print(md.read_text())
+        return
+
+    if a.cmd == "figures":
+        from .figures import generate_all
+
+        out = generate_all(cfg)
+        for label, path in out.items():
+            print(f"  {label}: {path}")
 
 
 def _preflight_part1(cfg: dict, evaluators: list[str]) -> None:
