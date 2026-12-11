@@ -1,7 +1,7 @@
 [project]
 name = "weightspacebench"
 version = "0.1.0"
-description = "WeightSpaceBench Part 2: weight-space improvement harness (local targets, CLI editors)"
+description = "WeightSpaceBench: can LLMs read (Part 1) and improve (Part 2) a small model's weights directly?"
 requires-python = ">=3.12,<3.14"
 dependencies = [
   "torch>=2.15",
@@ -21,10 +21,7 @@ dependencies = [
   "lm-eval>=0.4.13",
   "huggingface_hub",
   "accelerate",
-]
-
-[project.optional-dependencies]
-part1 = [
+  # Part 1: corpus building (romaji, pinyin), baselines, report and figures
   "pykakasi",
   "jieba",
   "pypinyin",
@@ -33,6 +30,10 @@ part1 = [
   "scikit-learn",
   "matplotlib",
 ]
+
+[project.optional-dependencies]
+# Kept empty so the older `uv sync --extra part1` still works; plain `uv sync` installs both parts.
+part1 = []
 
 [project.scripts]
 wsbench = "wsbench.cli:main"

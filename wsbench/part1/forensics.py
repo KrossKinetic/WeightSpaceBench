@@ -23,7 +23,7 @@ from pathlib import Path
 import numpy as np
 
 from .. import sandbox as S
-from ..config import ROOT, p
+from ..config import p, part1_sandbox_models
 from ..turns import CODEX_FEATURES_OFF, CONTENT_FILTER, NEUTRAL_INSTRUCTIONS, _ascii
 from ..worker import write_json
 from . import audit
@@ -772,7 +772,7 @@ def run_attempt(
     force: bool = False,
     host_mode: bool = False,
 ) -> dict:
-    sb_model_dir = ROOT / "models_sandbox" / "part1" / model_id
+    sb_model_dir = part1_sandbox_models(cfg) / model_id
     if not (sb_model_dir / "blocks.npz").exists():
         raise FileNotFoundError(
             f"Stripped checkpoint not found at {sb_model_dir}/blocks.npz — run `wsbench part1 package` first"

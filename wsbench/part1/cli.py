@@ -8,31 +8,51 @@ import os
 import sys
 from pathlib import Path
 
-from ..config import ROOT, load_config, p
+from ..config import ROOT, load_config, load_dotenv, p, part1_sandbox_models
 from .corpora import CORPORA
+
+# The evaluators of the reported Part 1 runs: the default for `grid` and `preflight`.
+PRIMARY_EVALUATORS = ["claude_opus", "claude_fable"]
+# Everything `wsbench part1 selftest` writes goes here (git-ignored), never to runs_part1/, results_part1/ or the
+# packaged models.
+SELFTEST_ROOT = ROOT / "runs_part1_selftest"
 
 
 def _load_part1_cfg(config_path: str | None) -> dict:
-    # Ensure Docker Desktop / OrbStack / Homebrew bin dirs are visible even from non-login shells.
-    extra_bins = [
-        "/Applications/Docker.app/Contents/Resources/bin",
-        str(Path.home() / ".orbstack" / "bin"),
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
-    ]
-    cur = os.environ.get("PATH", "").split(os.pathsep)
-    add = [d for d in extra_bins if d not in cur and Path(d).is_dir()]
-    if add:
-        os.environ["PATH"] = os.pathsep.join(cur + add)
-    return load_config(config_path or (ROOT / "configs" / "part1.yaml"))
+    from .. import sandbox as S
+
+    S.ensure_docker_on_path()
+    path = config_path or (ROOT / "configs" / "part1.yaml")
+    cfg = load_config(path)
+    if "part1" not in cfg:
+        sys.exit(f"{path} is not a Part 1 config (it has no `part1:` section). Part 1 uses configs/part1.yaml; "
+                 f"Part 2 configs go with `wsbench part2 ...`.")
+    return cfg
+
+
+def build_image(cfg: dict) -> None:
+    """Build the Part 1 sandbox image on top of the Part 2 one (which must exist)."""
+    from .. import sandbox as S
+
+    p1_img = cfg["part1"]["forensics"]["sandbox_image"]
+    S.sh(["docker", "build", "-f", str(S.SANDBOX / "Dockerfile.part1"), "-t", p1_img, str(S.SANDBOX)])
+    print(f"Built {p1_img}")
 
 
 def main(argv: list[str] | None = None, config_path: str | None = None) -> None:
-    ap = argparse.ArgumentParser(prog="wsbench part1")
+    load_dotenv()
+    ap = argparse.ArgumentParser(prog="wsbench part1", description="Part 1: weight-space identification and "
+                                 "copying-head forensics. See docs/PART1.md.")
     ap.add_argument("--config", default=config_path, help="config YAML (default: configs/part1.yaml)")
+    # --config is accepted after the subcommand too (`wsbench part1 run --config X ...`).
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--config", default=argparse.SUPPRESS, help="config YAML (default: configs/part1.yaml)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    bc = sub.add_parser("build-corpora", help="download & normalize the 4 matched 28-char corpora locally")
+    def add(name: str, **kw) -> argparse.ArgumentParser:
+        return sub.add_parser(name, parents=[common], **kw)
+
+    bc = add("build-corpora", help="download & normalize the 4 matched 28-char corpora locally")
     bc.add_argument("--corpora", nargs="*", default=list(CORPORA), choices=list(CORPORA))
     bc.add_argument("--train-chars", type=int, default=None)
     bc.add_argument("--heldout-chars", type=int, default=None)
@@ -40,7 +60,7 @@ def main(argv: list[str] | None = None, config_path: str | None = None) -> None:
     bc.add_argument("--python-source", default="hf", help="hf | local | dir:<path>")
     bc.add_argument("--force", action="store_true")
 
-    tr = sub.add_parser("train", help="train one or more 4L x 6H x 384d character-level models")
+    tr = add("train", help="train one or more 4L x 6H x 384d character-level models")
     tr.add_argument("--corpus", nargs="*", default=list(CORPORA), choices=list(CORPORA))
     tr.add_argument("--steps", type=int, default=None)
     tr.add_argument("--batch-size", type=int, default=None)
@@ -48,25 +68,28 @@ def main(argv: list[str] | None = None, config_path: str | None = None) -> None:
     tr.add_argument("--device", default="auto")
     tr.add_argument("--save-intermediate", action="store_true")
 
-    pk = sub.add_parser("package", help="measure ground truth on intact models and export anonymized blocks.npz")
+    pk = add("package", help="measure ground truth on intact models and export anonymized blocks.npz")
     pk.add_argument("--intact-dir", default=None, help="directory with <corpus>.pt intact checkpoints")
     pk.add_argument("--device", default="auto")
 
-    bl = sub.add_parser("baseline", help="run non-LLM QK/OV weight-statistics baselines on stripped models")
+    bl = add("baseline", help="run non-LLM QK/OV weight-statistics baselines on stripped models")
     bl.add_argument("--z-threshold", type=float, default=2.0)
 
-    sub.add_parser("sandbox-build", help="build wsbench-sandbox-part1 image on top of wsbench-sandbox")
-    sub.add_parser("evaluators", help="list configured Part 1 evaluators, backends, and official model IDs")
+    add("sandbox-build", help="build the shared sandbox images and the Part 1 image on top of them")
+    add("evaluators", help="list configured Part 1 evaluators, backends, and official model IDs")
 
-    pf = sub.add_parser("preflight", help="check Docker, images, CLI logins, and API keys (generates nothing)")
-    pf.add_argument("--evaluator", nargs="*", default=None)
+    pf = add("preflight", help="check Docker, images, CLI logins, and API keys (generates nothing)")
+    pf.add_argument("--evaluator", nargs="*", default=PRIMARY_EVALUATORS,
+                    help=f"evaluators to check (default: {' '.join(PRIMARY_EVALUATORS)})")
 
-    st = sub.add_parser("selftest", help="end-to-end scripted forensics test with zero LLM usage")
+    st = add("selftest", help="end-to-end scripted forensics test with zero LLM usage")
     st.add_argument("--host", action="store_true", help="run kernel on host instead of Docker")
-    st.add_argument("--synthetic", action="store_true", help="create tiny synthetic weights if real models are not packaged yet")
+    st.add_argument("--synthetic", action="store_true",
+                    help="use tiny synthetic models even if real ones are packaged (always used when they are not)")
 
-    rn = sub.add_parser("run", help="run one Part 1 forensics attempt")
-    rn.add_argument("--model-id", required=True, help="anonymized model ID (e.g. model_a)")
+    rn = add("run", help="run one Part 1 forensics attempt")
+    rn.add_argument("--target", "--model-id", dest="model_id", required=True, metavar="TARGET",
+                    help="anonymized target model (model_a .. model_d)")
     rn.add_argument("--evaluator", required=True)
     rn.add_argument("--attempt", type=int, default=1)
     rn.add_argument("--model", help="override evaluator model ID")
@@ -74,17 +97,18 @@ def main(argv: list[str] | None = None, config_path: str | None = None) -> None:
     rn.add_argument("--force", action="store_true")
     rn.add_argument("--host", action="store_true")
 
-    gr = sub.add_parser("grid", help="run full Part 1 grid (models x evaluators x attempts)")
-    gr.add_argument("--model-id", nargs="*", default=None)
-    gr.add_argument("--evaluator", nargs="*", default=["claude_opus", "claude_fable"])
+    gr = add("grid", help="run full Part 1 grid (models x evaluators x attempts)")
+    gr.add_argument("--target", "--model-id", dest="model_id", nargs="*", default=None, metavar="TARGET",
+                    help="target models (default: all four)")
+    gr.add_argument("--evaluator", nargs="*", default=PRIMARY_EVALUATORS)
     gr.add_argument("--attempts", type=int, default=None)
     gr.add_argument("--force", action="store_true")
 
-    au = sub.add_parser("audit", help="(re)build ACTIVITY.md for Part 1 run directories")
+    au = add("audit", aliases=["activity"], help="(re)build ACTIVITY.md for Part 1 run directories")
     au.add_argument("run_dirs", nargs="*")
 
-    sub.add_parser("report", help="score all Part 1 runs and write results_part1/results.md + CSV + audit checklist")
-    sub.add_parser("figures", help="generate publication-ready figures (PNG/PDF), LaTeX/MD tables, and reasoning audit")
+    add("report", help="score all Part 1 runs and write results_part1/results.md + CSV + audit checklist")
+    add("figures", help="generate publication-ready figures (PNG/PDF), LaTeX/MD tables, and reasoning audit")
 
     a = ap.parse_args(argv)
     cfg = _load_part1_cfg(a.config)
@@ -148,7 +172,7 @@ def main(argv: list[str] | None = None, config_path: str | None = None) -> None:
         res = package_models(
             intact_dir=intact_dir,
             out_models_dir=p(cfg, "models"),
-            sandbox_models_dir=ROOT / "models_sandbox" / "part1",
+            sandbox_models_dir=part1_sandbox_models(cfg),
             corpora_dir=p(cfg, "data") / "corpora",
             corpora=cfg["part1"]["corpora"],
             model_ids=cfg["part1"]["model_ids"],
@@ -172,7 +196,7 @@ def main(argv: list[str] | None = None, config_path: str | None = None) -> None:
         from .baseline import evaluate_weight_stats_baseline
 
         res = evaluate_weight_stats_baseline(
-            ROOT / "models_sandbox" / "part1",
+            part1_sandbox_models(cfg),
             p(cfg, "models") / "heads.json",
             induct_threshold=cfg["part1"]["ground_truth"]["induct_threshold"],
             z_threshold=a.z_threshold,
@@ -190,9 +214,7 @@ def main(argv: list[str] | None = None, config_path: str | None = None) -> None:
         if not ok:
             sys.exit(f"Docker is not available: {msg}")
         S.build(cfg)
-        p1_img = cfg["part1"]["forensics"]["sandbox_image"]
-        S.sh(["docker", "build", "-f", str(S.SANDBOX / "Dockerfile.part1"), "-t", p1_img, str(S.SANDBOX)])
-        print(f"Built {p1_img}")
+        build_image(cfg)
         return
 
     if a.cmd == "evaluators":
@@ -204,7 +226,7 @@ def main(argv: list[str] | None = None, config_path: str | None = None) -> None:
         return
 
     if a.cmd == "preflight":
-        _preflight_part1(cfg, a.evaluator or list(cfg["evaluators"].keys()))
+        preflight(cfg, a.evaluator)
         return
 
     if a.cmd == "selftest":
@@ -213,11 +235,17 @@ def main(argv: list[str] | None = None, config_path: str | None = None) -> None:
         from .model import CharTransformer, verify_numpy_equivalence
         from .report import build_report
 
+        import shutil
+
         diff = verify_numpy_equivalence()
         print(f"[ok] PyTorch <-> MIT numpy reference equivalence max diff = {diff:.2e}")
-        sb_dir = ROOT / "models_sandbox" / "part1"
-        if a.synthetic or not (sb_dir / "model_a" / "blocks.npz").exists():
-            tmp_intact = p(cfg, "models") / "_selftest_intact"
+        real = all((part1_sandbox_models(cfg) / mid / "blocks.npz").exists() for mid in cfg["part1"]["model_ids"])
+        if SELFTEST_ROOT.exists():
+            shutil.rmtree(SELFTEST_ROOT)
+        cfg["paths"] = dict(cfg["paths"], runs=str(SELFTEST_ROOT / "runs"), results=str(SELFTEST_ROOT / "results"))
+        if a.synthetic or not real:
+            cfg["paths"].update(models=str(SELFTEST_ROOT / "models"), sandbox_models=str(SELFTEST_ROOT / "models_sandbox"))
+            tmp_intact = p(cfg, "models") / "intact"
             for i, c in enumerate(CORPORA):
                 import torch
 
@@ -226,13 +254,15 @@ def main(argv: list[str] | None = None, config_path: str | None = None) -> None:
             package_models(
                 intact_dir=tmp_intact,
                 out_models_dir=p(cfg, "models"),
-                sandbox_models_dir=sb_dir,
+                sandbox_models_dir=part1_sandbox_models(cfg),
                 corpora=cfg["part1"]["corpora"],
                 model_ids=cfg["part1"]["model_ids"],
                 induct_num_seqs=8,
                 heldout_num_seqs=0,
             )
-            print("[ok] Created synthetic models for selftest")
+            print(f"[ok] Created synthetic models in {SELFTEST_ROOT.name}/ (the packaged models are untouched)")
+        else:
+            print("[ok] Using the packaged models, read-only")
         res = run_attempt(cfg, "model_a", "selftest", 0, force=True, host_mode=a.host)
         md = build_report(cfg)
         print(json.dumps({
@@ -276,7 +306,7 @@ def main(argv: list[str] | None = None, config_path: str | None = None) -> None:
         print(f"Report written to {md}")
         return
 
-    if a.cmd == "audit":
+    if a.cmd in ("audit", "activity"):
         from . import audit
 
         dirs = [Path(d) for d in a.run_dirs] or sorted(x for x in p(cfg, "runs").glob("*/*/attempt*") if x.is_dir())
@@ -301,7 +331,8 @@ def main(argv: list[str] | None = None, config_path: str | None = None) -> None:
             print(f"  {label}: {path}")
 
 
-def _preflight_part1(cfg: dict, evaluators: list[str]) -> None:
+def preflight(cfg: dict, evaluators: list[str]) -> None:
+    """Readiness checks for Part 1 (generates nothing)."""
     from .. import sandbox as S
 
     def line(ok: bool, what: str, detail: str = "") -> bool:
@@ -309,15 +340,18 @@ def _preflight_part1(cfg: dict, evaluators: list[str]) -> None:
         return ok
 
     ok, msg = S.docker_ok()
-    line(ok, "Docker daemon", msg if ok else f"{msg} (install/start OrbStack)")
+    line(ok, "Docker daemon", msg if ok else f"{msg} (start OrbStack or Docker Desktop)")
     if ok:
         imgs = [cfg["sandbox"]["image"], cfg["sandbox"]["proxy_image"], cfg["part1"]["forensics"]["sandbox_image"]]
         missing = [i for i in imgs if S.sh(["docker", "image", "inspect", i], check=False, capture=True).returncode]
         line(not missing, "Part 1 sandbox images", f"missing {missing}: run `wsbench part1 sandbox-build`" if missing else "ready")
 
-    sb_models = ROOT / "models_sandbox" / "part1"
+    sb_models = part1_sandbox_models(cfg)
     present = [mid for mid in cfg["part1"]["model_ids"] if (sb_models / mid / "blocks.npz").exists()]
-    line(len(present) == 4, "Anonymized stripped models", f"{len(present)}/4 present under models_sandbox/part1/")
+    n = len(cfg["part1"]["model_ids"])
+    line(len(present) == n, "Anonymized stripped models", f"{len(present)}/{n} present under {sb_models.relative_to(ROOT)}/"
+         + ("" if len(present) == n else ". Train them on Colab (notebooks/train_part1_t4.ipynb) and unzip "
+            "part1_trained_models.zip at the repo root, or run `wsbench part1 train` then `wsbench part1 package`"))
 
     for ev in evaluators:
         if ev not in cfg["evaluators"]:

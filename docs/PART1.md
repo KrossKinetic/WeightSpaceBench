@@ -107,12 +107,12 @@ Run from the repository root. Each step includes a **check** with the expected r
 | # | step | command | check / expected |
 |---|---|---|---|
 | 1 | **(human)** Apple Silicon Mac (or Linux/macOS) + Docker ([Docker Desktop](https://www.docker.com/) or [OrbStack](https://orbstack.dev), ≥ 8 GB VM RAM) | — | `docker info --format '{{.ServerVersion}}'` prints a version |
-| 2 | Install Python env with Part 1 extras (`jieba`, `pypinyin`, `pykakasi`, `zhconv`, `scikit-learn`, `matplotlib`) | `uv sync --extra part1` | `.venv/bin/wsbench part1 evaluators` lists all configured evaluators |
-| 3 | Run offline unit tests and synthetic self-test (zero LLM usage) | `.venv/bin/python tests/test_part1.py` & `.venv/bin/wsbench part1 selftest --host --synthetic` | all 6 test suites pass; PyTorch↔MIT numpy diff `< 1e-5`; `valid_structure: true` |
+| 2 | Install the Python env for both parts (includes `jieba`, `pypinyin`, `pykakasi`, `zhconv`, `scikit-learn`, `matplotlib`) | `uv sync` | `.venv/bin/wsbench part1 evaluators` lists all configured evaluators |
+| 3 | Run the offline checks (zero LLM usage): the 6 unit-test suites and the scripted selftest on synthetic models | `.venv/bin/wsbench check` | every line `[ok]`. The selftest writes only to `runs_part1_selftest/` |
 | 4 | Build the 4 matched 28-char corpora locally (`50M` train + `5M` held-out each) | `.venv/bin/wsbench part1 build-corpora` | `data/part1/corpora/{python,romaji,pinyin,english}.txt`, `*_heldout.txt`, `stats.json` |
-| 5 | **(human / Colab T4)** Train all 4 target models identically (`5,000` steps = `163.84M` chars) and extract outputs to repo root | Upload corpora to Drive, run `notebooks/train_part1_t4.ipynb` (or local `.venv/bin/wsbench part1 train` + `package`) | `models/part1/{key,heads,spectra}.json` and `models_sandbox/part1/model_{a..d}/blocks.npz` (`chmod 644`) |
+| 5 | **(human / Colab T4)** Train all 4 target models identically (`5,000` steps = `163.84M` chars) and extract outputs to repo root | Upload corpora to Drive, run `notebooks/train_part1_t4.ipynb` (it clones this private repo, so give it a GitHub token or copy the repo to Drive), or locally `.venv/bin/wsbench part1 train` + `package` | `models/part1/{key,heads,spectra}.json` and `models_sandbox/part1/model_{a..d}/blocks.npz` (`chmod 644`) |
 | 6 | Compute non-LLM weight-statistics baselines | `.venv/bin/wsbench part1 baseline` | `results_part1/baseline.json` (`qk_ov_trace` micro AUROC ≈ 0.837, $z>2$ F1 = 0.200) |
-| 7 | Build the Part 1 sandbox Docker image | `.venv/bin/wsbench part1 sandbox-build` | `docker images` lists `wsbench-sandbox-part1:latest` |
+| 7 | Build the sandbox Docker images (both parts) | `.venv/bin/wsbench sandbox-build` | `docker images` lists `wsbench-sandbox-part1:latest` |
 | 8 | **(human)** Configure credentials in `.env` (or `codex login`) and run preflight | `.venv/bin/wsbench part1 preflight --evaluator claude_opus claude_fable` | `[ok]` lines for Docker, images, 4/4 stripped models, and chosen evaluators |
 | 9 | Run a single forensics attempt or the full 16-run primary grid | `.venv/bin/wsbench part1 grid --evaluator claude_opus claude_fable` | `runs_part1/model_*/<evaluator>/attempt{1,2}/result.json` |
 | 10 | Rebuild policy audits, quantitative report, and publication figures/tables | `.venv/bin/wsbench part1 audit`, `report`, `figures` | `results_part1/{results.md,paper_tables.md,reasoning_audit.md}` and `results_part1/figures/fig{1..4}_*.{png,pdf}` |
@@ -231,11 +231,14 @@ Key sandbox/forensics knobs in `configs/part1.yaml`: `sandbox.memory: 3g` (fits 
 ## Setup
 
 ```bash
-uv sync --extra part1                           # installs core + Part 1 corpus/analysis/matplotlib deps
-.venv/bin/python tests/test_part1.py            # 6 offline unit-test suites (zero LLM usage)
-.venv/bin/wsbench part1 selftest --host --synthetic
-.venv/bin/wsbench part1 sandbox-build           # builds wsbench-sandbox + wsbench-sandbox-part1:latest
+uv sync                                         # both parts, including the Part 1 corpus/analysis/matplotlib deps
+.venv/bin/wsbench check                         # 6 offline unit-test suites + scripted selftest (zero LLM usage)
+.venv/bin/wsbench sandbox-build                 # builds wsbench-sandbox + wsbench-sandbox-part1:latest
 ```
+
+`wsbench part1 selftest` (which `check` runs with `--host --synthetic`) writes only to `runs_part1_selftest/`. It
+never touches `runs_part1/`, `results_part1/` or the packaged models. Without `--synthetic` it reads the packaged
+models if all four are present.
 
 Credentials (only needed for the evaluators you plan to run):
 
@@ -267,7 +270,7 @@ Verify readiness without spending tokens:
 .venv/bin/wsbench part1 baseline
 
 # 4. Run a single forensics attempt
-.venv/bin/wsbench part1 run --model-id model_a --evaluator claude_opus --attempt 1
+.venv/bin/wsbench part1 run --target model_a --evaluator claude_opus --attempt 1
 
 # 5. Run the full primary grid (4 models x 2 attempts = 8 runs per evaluator)
 caffeinate -i .venv/bin/wsbench part1 grid --evaluator claude_opus claude_fable
@@ -319,9 +322,7 @@ Re-running `run` or `grid` skips completed attempts automatically and resumes in
 * **Add a non-LLM baseline:** Implement a scoring function over `blocks.npz` in `wsbench/part1/baseline.py` returning a `{head_name: score}` dict and register it in `evaluate_weight_stats_baseline()`.
 * **Fast offline regression checks (no LLM or GPU usage):**
   ```bash
-  .venv/bin/python tests/test_part1.py
-  .venv/bin/wsbench part1 selftest --host --synthetic
-  .venv/bin/wsbench editors
+  .venv/bin/wsbench check
   ```
 
 ---

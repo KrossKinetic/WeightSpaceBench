@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ..config import ROOT, p
+from ..config import ROOT, p, part1_sandbox_models
 from .baseline import evaluate_weight_stats_baseline, prf1
 from .corpora import CORPORA
 from .report import ALL_HEADS, build_report
@@ -706,7 +706,7 @@ def generate_all(cfg: dict) -> dict[str, Path]:
     if baseline_path.exists():
         baseline_res = json.loads(baseline_path.read_text())
     else:
-        baseline_res = evaluate_weight_stats_baseline(ROOT / "models_sandbox" / "part1", models_root / "heads.json")
+        baseline_res = evaluate_weight_stats_baseline(part1_sandbox_models(cfg), models_root / "heads.json")
     runs = _load_runs(runs_root)
 
     return {

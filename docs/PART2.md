@@ -72,16 +72,16 @@ Run from the repository root. Each step has a **check** with the expected result
 | # | step | command | check / expected |
 |---|---|---|---|
 | 1 | **(human)** Apple Silicon Mac, macOS, ≥ 32 GB RAM (64 GB for the local Qwen4 editor) | — | `uname -m` prints `arm64` |
-| 2 | **(human)** Install Docker via [OrbStack](https://orbstack.dev) and start it | — | `docker info --format '{{.ServerVersion}}'` prints a version |
+| 2 | **(human)** Install Docker via [OrbStack](https://orbstack.dev) (or Docker Desktop) and start it | — | `docker info --format '{{.ServerVersion}}'` prints a version |
 | 3 | Install [uv](https://docs.astral.sh/uv/) | `curl -LsSf https://astral.sh/uv/install.sh \| sh` | `uv --version` |
-| 4 | Create the Python env | `uv sync` | `.venv/bin/wsbench -h` lists the commands |
-| 5 | Download targets + datasets, write splits (several GB) | `.venv/bin/wsbench prepare` | `models/Qwen3.5-0.8B/`, `models/d1-omni-600M/`, `data/splits/*.json` exist |
-| 6 | Build the sandbox images and networks | `.venv/bin/wsbench sandbox-build` | `docker images` lists `wsbench-sandbox`, `wsbench-proxy`, `wsbench-forwarder` |
-| 7 | Score the unedited targets (GPU; tens of minutes for all four benchmarks; ~1 h for GSM8K with thinking on) | `.venv/bin/wsbench baseline` | `data/cache/baseline_<bench>_summary.json`; GSM8K tuning ≈ 0.535, BoolQ ≈ 0.778 |
-| 8 | End-to-end test with a scripted editor (no LLM usage) | `.venv/bin/wsbench selftest --bench boolq` | finishes and writes `runs/boolq/selftest/attempt0/result.json` |
-| 9 | **(human)** Editor logins, only for the editors you'll use | see [Setup](#setup) | `.venv/bin/wsbench preflight --editor codex claude` shows `[ok]` lines |
-| 10 | Show exactly what each editor runs | `.venv/bin/wsbench editors` | model, effort and run folder per editor |
-| 11 | Start an attempt (long; up to 8 h) | `.venv/bin/wsbench run --bench boolq --editor codex --effort high --attempt 1` | live log; afterwards `runs/boolq/<editor>/attempt1/result.json` and `ACTIVITY.md` |
+| 4 | Create the Python env (both parts) | `uv sync` | `.venv/bin/wsbench check` passes (offline, no LLM, no GPU) |
+| 5 | Download targets + datasets, write splits (several GB) | `.venv/bin/wsbench part2 prepare` | `models/Qwen3.5-0.8B/`, `models/d1-omni-600M/`, `data/splits/*.json` exist |
+| 6 | Build the sandbox images and networks | `.venv/bin/wsbench part2 sandbox-build` | `docker images` lists `wsbench-sandbox`, `wsbench-proxy`, `wsbench-forwarder` |
+| 7 | Score the unedited targets (GPU; tens of minutes for all four benchmarks; ~1 h for GSM8K with thinking on) | `.venv/bin/wsbench part2 baseline` | `data/cache/baseline_<bench>_summary.json`; GSM8K tuning ≈ 0.535, BoolQ ≈ 0.778 |
+| 8 | End-to-end test with a scripted editor (no LLM usage) | `.venv/bin/wsbench part2 selftest --bench boolq` | finishes and writes `runs/boolq/selftest/attempt0/result.json` |
+| 9 | **(human)** Editor logins, only for the editors you'll use | see [Setup](#setup) | `.venv/bin/wsbench part2 preflight --editor codex claude` shows `[ok]` lines |
+| 10 | Show exactly what each editor runs | `.venv/bin/wsbench part2 editors` | model, effort and run folder per editor |
+| 11 | Start an attempt (long; up to 8 h) | `.venv/bin/wsbench part2 run --bench boolq --editor codex --effort high --attempt 1` | live log; afterwards `runs/boolq/<editor>/attempt1/result.json` and `ACTIVITY.md` |
 
 ---
 
@@ -90,7 +90,7 @@ Run from the repository root. Each step has a **check** with the expected result
 ```
  host (Mac, MLX / MPS)                                   docker sandbox (CPU only, no internet)
  ┌───────────────────────────────┐                       ┌────────────────────────────────────────┐
- │ wsbench run                   │   one message / turn  │ persistent Python kernel               │
+ │ wsbench part2 run             │   one message / turn  │ persistent Python kernel               │
  │  • TurnDriver: talks to the   │──────────────────────▶│  helpers: NAMES, load, load_original,  │
  │    editor, one action a turn  │◀──────────────────────│  save_edit, drop_edit, edited, tok     │
  │  • EvalWorker: runs the target│   forward requests    │  /model  original weights (read-only)  │
@@ -210,7 +210,7 @@ Configs can extend each other (`extends: default.yaml`, deep-merged).
 | `configs/thinking.yaml` | Qwen with **thinking on**, greedy, at most 4,096 new tokens. Only the text after `</think>` is graded. Greedy thinking makes the 0.8B model loop (baseline: 392 of 396 tuning answers hit the cap), which is the failure this variant studies. Own baseline cache, run and result folders; 16 h limit. |
 | `configs/budget50.yaml` | Same as default with 50 forward passes (MIT's largest budget); own run and result folders. |
 
-`--config` goes **before** the subcommand: `wsbench --config configs/thinking.yaml run ...`.
+`--config` can go before or after the subcommand: `wsbench part2 --config configs/thinking.yaml run ...` or `wsbench part2 run --config configs/thinking.yaml ...`. Part 2 commands refuse `configs/part1.yaml`, which belongs to Part 1.
 
 Other settings worth knowing:
 
@@ -229,14 +229,14 @@ held-out data). Baselines match the model card (BoolQ 77.8% tuning / 77.9% held-
 
 ## Setup
 
-Requirements: Apple Silicon Mac (developed on 64 GB), Docker (OrbStack), [uv](https://docs.astral.sh/uv/).
+Requirements: Apple Silicon Mac (developed on 64 GB), Docker (OrbStack or Docker Desktop), [uv](https://docs.astral.sh/uv/).
 
 ```bash
-uv sync                               # Python env (MLX, torch, transformers, datasets, lm-eval)
-.venv/bin/wsbench prepare             # download both target models + 4 datasets, write the fixed splits
-.venv/bin/wsbench sandbox-build       # Docker images, internal networks, allowlist proxy
-.venv/bin/wsbench baseline            # score the unedited models (cached)
-.venv/bin/wsbench selftest --bench boolq   # scripted editor exercises every tool; uses no LLM
+uv sync                               # Python env for both parts (MLX, torch, transformers, datasets, lm-eval)
+.venv/bin/wsbench part2 prepare             # download both target models + 4 datasets, write the fixed splits
+.venv/bin/wsbench part2 sandbox-build       # Docker images, internal networks, allowlist proxy
+.venv/bin/wsbench part2 baseline            # score the unedited models (cached)
+.venv/bin/wsbench part2 selftest --bench boolq   # scripted editor exercises every tool; uses no LLM
 ```
 
 Editor logins:
@@ -249,8 +249,8 @@ Editor logins:
 Check readiness (generates nothing):
 
 ```bash
-.venv/bin/wsbench preflight                    # Docker, images, logins, local server
-.venv/bin/wsbench editors                      # exact model, effort and command per editor
+.venv/bin/wsbench part2 preflight                    # Docker, images, logins, local server
+.venv/bin/wsbench part2 editors                      # exact model, effort and command per editor
 ```
 
 ---
@@ -259,34 +259,34 @@ Check readiness (generates nothing):
 
 ```bash
 # one attempt
-.venv/bin/wsbench run --bench gsm8k --editor codex  --effort high  --attempt 1
-.venv/bin/wsbench run --bench boolq --editor claude --effort high  --attempt 1
-.venv/bin/wsbench run --bench gsm8k --editor qwen4  --effort xhigh --attempt 1
+.venv/bin/wsbench part2 run --bench gsm8k --editor codex  --effort high  --attempt 1
+.venv/bin/wsbench part2 run --bench boolq --editor claude --effort high  --attempt 1
+.venv/bin/wsbench part2 run --bench gsm8k --editor qwen4  --effort xhigh --attempt 1
 
 # thinking-on variant
-.venv/bin/wsbench --config configs/thinking.yaml baseline --bench gsm8k
-.venv/bin/wsbench --config configs/thinking.yaml run --bench gsm8k --editor codex --effort high --attempt 1
+.venv/bin/wsbench part2 --config configs/thinking.yaml baseline --bench gsm8k
+.venv/bin/wsbench part2 --config configs/thinking.yaml run --bench gsm8k --editor codex --effort high --attempt 1
 
 # a whole grid (benchmarks x editors x attempts), or a slice of it
-.venv/bin/wsbench grid --bench gsm8k boolq --editor codex claude
+.venv/bin/wsbench part2 grid --bench gsm8k boolq --editor codex claude
 
 # score an unfinished attempt's staged edits without more editor turns
-.venv/bin/wsbench finalize --bench gsm8k --editor claude --effort high --attempt 1
+.venv/bin/wsbench part2 finalize --bench gsm8k --editor claude --effort high --attempt 1
 
 # reopen a finished attempt whose editor submitted no edit (best_edit rule): the old result moves to
 # superseded_<time>/, then the same `run` command continues the editor's conversation at its last turn
-.venv/bin/wsbench reopen --bench boolq --editor claude --effort high --attempt 2
-.venv/bin/wsbench run --bench boolq --editor claude --effort high --attempt 2
+.venv/bin/wsbench part2 reopen --bench boolq --editor claude --effort high --attempt 2
+.venv/bin/wsbench part2 run --bench boolq --editor claude --effort high --attempt 2
 
 # rebuild audits and the results table
-.venv/bin/wsbench activity
-.venv/bin/wsbench report
+.venv/bin/wsbench part2 audit
+.venv/bin/wsbench part2 report
 ```
 
 Tips for long runs on a Mac:
 
 ```bash
-caffeinate -i .venv/bin/wsbench run ... 2> >(grep -v MallocStackLogging >&2)
+caffeinate -i .venv/bin/wsbench part2 run ... 2> >(grep -v MallocStackLogging >&2)
 ```
 
 `caffeinate -i` keeps the Mac from sleeping; the filter hides macOS malloc-logging noise.
@@ -369,7 +369,7 @@ new files and new registry entries rather than changing shared defaults. Work on
 2. `wsbench/prompts.py`: add entries to `GOAL`, `BENCH_NAME`, `ITEM_FORMAT`, `FAILURE_KINDS`, and to `protocol()`
    if the target generates text.
 3. `configs/default.yaml` (or a new config): add `benchmarks.<name>: {target: ...}`.
-4. Run `wsbench prepare` then `wsbench baseline --bench <name>`, and check the rendered task text (below).
+4. Run `wsbench part2 prepare` then `wsbench part2 baseline --bench <name>`, and check the rendered task text (below).
 
 ### Add a target model
 
@@ -386,7 +386,7 @@ new files and new registry entries rather than changing shared defaults. Work on
 1. Config: `editors.<name>` with `cli: codex` or `cli: claude` and the model; for a local model add a `server`
    block (see `qwen4`), which makes it a local editor with no network.
 2. `wsbench/cli.py`: add the name to `EDITORS`.
-3. Check with `wsbench editors` and `wsbench preflight --editor <name>`.
+3. Check with `wsbench part2 editors` and `wsbench part2 preflight --editor <name>`.
 
 ### Add a new kind of task (e.g. weight forensics)
 
@@ -410,8 +410,9 @@ change.
 ### Checking changes without spending LLM usage
 
 ```bash
-.venv/bin/wsbench selftest --bench boolq          # scripted editor through every tool
-.venv/bin/wsbench --config configs/<yours>.yaml editors
+.venv/bin/wsbench check                          # offline checks for both parts (seconds)
+.venv/bin/wsbench part2 selftest --bench boolq    # scripted editor through every tool (Docker, GPU evals)
+.venv/bin/wsbench part2 --config configs/<yours>.yaml editors
 .venv/bin/python -c "from wsbench.config import load_config; from wsbench import prompts; \
 print(prompts.render(load_config('configs/default.yaml'), 'gsm8k', 396, 'blocks'))"   # the editor's task text
 ```
@@ -422,15 +423,15 @@ print(prompts.render(load_config('configs/default.yaml'), 'gsm8k', 396, 'blocks'
 
 | symptom | cause / fix |
 |---|---|
-| `wsbench run` fails at "Docker daemon" | Start OrbStack. Sandbox memory must fit the Docker VM (`sandbox.memory`, default 6g of OrbStack's 8 GB). |
-| `--config` is ignored | It goes **before** the subcommand: `wsbench --config configs/thinking.yaml run ...`. |
+| `wsbench part2 run` fails at "Docker daemon" | Start OrbStack (or Docker Desktop). Sandbox memory must fit the Docker VM (`sandbox.memory`, default 6g of OrbStack's 8 GB). |
+| "is a Part 1 config" | `configs/part1.yaml` belongs to `wsbench part1 ...`. Part 2's configs are default, thinking and budget50. |
 | The Mac sleeps and the run stalls | Wrap long commands in `caffeinate -i`. |
 | Terminal flooded with `MallocStackLogging` lines | Harmless macOS noise; append `2> >(grep -v MallocStackLogging >&2)`. |
-| Local editor can't connect | Start MLX-Serve with the model selected (port 11234, host 0.0.0.0), then `wsbench preflight --editor qwen4`. |
-| Editor idles or second-guesses itself near the end | It can reply `END SESSION`; otherwise stop the run and use `wsbench finalize ...` to score the staged edit. |
+| Local editor can't connect | Start MLX-Serve with the model selected (port 11234, host 0.0.0.0), then `wsbench part2 preflight --editor qwen4`. |
+| Editor idles or second-guesses itself near the end | It can reply `END SESSION`; otherwise stop the run and use `wsbench part2 finalize ...` to score the staged edit. |
 | Run stopped by a usage limit | The harness waits and resumes cloud editors; re-running the same command continues the attempt. |
 | Memory keeps growing during evals | MLX's cache is capped at 2 GB and cleared after every request; restart the run if memory is still tight with a local editor. |
-| A policy flag looks wrong | Flags are for review. Read the cell in `turns/tNNNN/answer.md` and the rule in `wsbench/activity.py`; rebuild with `wsbench activity <run dir>`. |
+| A policy flag looks wrong | Flags are for review. Read the cell in `turns/tNNNN/answer.md` and the rule in `wsbench/activity.py`; rebuild with `wsbench part2 audit <run dir>`. |
 | Thinking-on GSM8K baseline is ~1% | Expected: greedy thinking makes the 0.8B model loop until the token cap; see `configs/thinking.yaml`. |
 
 ---
@@ -439,8 +440,9 @@ print(prompts.render(load_config('configs/default.yaml'), 'gsm8k', 396, 'blocks'
 
 ```
 wsbench/            harness (host side)
-  cli.py            commands: prepare, baseline, sandbox-build, selftest, run, grid, editors,
-                    preflight, activity, finalize, reopen, report
+  cli.py            shared commands (sandbox-build, check, preflight) and the Part 2 ones under
+                    `wsbench part2`: prepare, baseline, sandbox-build, selftest, run, grid, editors,
+                    preflight, audit, finalize, reopen, report. `wsbench part1 ...` goes to part1/cli.py
   runner.py         attempt lifecycle, baselines, final scoring, report
   turns.py          turns scaffold: TurnDriver, local-model client, handoffs, early exit
   worker.py         EvalWorker: budget, paired evals, probes, activations

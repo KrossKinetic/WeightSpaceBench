@@ -19,6 +19,16 @@ def sh(cmd: list[str], check: bool = True, capture: bool = False) -> subprocess.
     return subprocess.run(cmd, check=check, text=True, capture_output=capture)
 
 
+def ensure_docker_on_path() -> None:
+    """Make the docker CLI of OrbStack or Docker Desktop (and Homebrew) visible even from non-login shells."""
+    extra_bins = ["/Applications/Docker.app/Contents/Resources/bin", str(Path.home() / ".orbstack" / "bin"),
+                  "/opt/homebrew/bin", "/usr/local/bin"]
+    cur = os.environ.get("PATH", "").split(os.pathsep)
+    add = [d for d in extra_bins if d not in cur and Path(d).is_dir()]
+    if add:
+        os.environ["PATH"] = os.pathsep.join(cur + add)
+
+
 def docker_ok() -> tuple[bool, str]:
     if not shutil.which("docker"):
         return False, "docker CLI not found"

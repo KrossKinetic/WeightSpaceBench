@@ -42,3 +42,24 @@ def cache_dir(cfg: dict) -> Path:
 
 def target_dir(cfg: dict, target: str) -> Path:
     return (ROOT / cfg["targets"][target]["local_dir"]).resolve()
+
+
+def part1_sandbox_models(cfg: dict) -> Path:
+    """Part 1's stripped, anonymized models (`<model_id>/blocks.npz`), mounted read-only into the sandbox.
+    paths.sandbox_models if set (the selftest points it at a scratch folder), else models_sandbox/part1, which is
+    where the Colab notebook's part1_trained_models.zip unpacks."""
+    return p(cfg, "sandbox_models") if cfg["paths"].get("sandbox_models") else ROOT / "models_sandbox" / "part1"
+
+
+def load_dotenv() -> None:
+    """Read KEY=VALUE lines from the project's .env (git-ignored) without overriding the environment."""
+    import os
+
+    f = ROOT / ".env"
+    if not f.exists():
+        return
+    for line in f.read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))

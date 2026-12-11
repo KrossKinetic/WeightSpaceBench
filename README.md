@@ -13,7 +13,7 @@ Python kernel, and the harness audits every cell it runs.
 | **Scored on** | 4-way language accuracy, calibration (Brier), copying-head precision / recall / F1 against behavioral ground truth | Held-out (70%) accuracy before vs after the edit |
 | **LLMs evaluated** | Claude Opus 5.5, Claude Fable 5.2 | Claude Opus 5.5, GPT-6.2 Sol, Qwen4-35B-A3B (local) |
 | **Docs** | [`docs/PART1.md`](docs/PART1.md), [`docs/PART1_DISCUSSION.md`](docs/PART1_DISCUSSION.md) | [`docs/PART2.md`](docs/PART2.md) |
-| **Commands** | `wsbench part1 ...` | `wsbench ...` |
+| **Commands** | `wsbench part1 ...` | `wsbench part2 ...` |
 
 Each part's doc is its source of truth, with a quick start checklist, how a run works, rules and enforcement,
 configs, data formats, troubleshooting and its own repository layout. Run outputs (transcripts, checkpoints,
@@ -21,34 +21,60 @@ results) stay local and are git-ignored.
 
 > **Note for AI coding agents.** Read the doc for the part you are changing before changing anything, and see
 > `AGENTS.md`. Never commit `.env`, `runs*/`, `results*/`, `data*/`, `models*/` or any `agent_home/` folder.
-> Long jobs (`baseline`, `run`, `grid`, `finalize`, training) take minutes to many hours; give the user the
-> command rather than starting them unasked.
+> Long jobs (`baseline`, `run`, `grid`, `finalize`, Part 2's `selftest`, training) take minutes to many hours;
+> give the user the command rather than starting them unasked.
 
 ---
 
-## Shared setup
+## Set up (both parts)
 
 Requirements: Apple Silicon Mac, Docker ([OrbStack](https://orbstack.dev) or Docker Desktop),
-[uv](https://docs.astral.sh/uv/). Part 1's target models were trained on a Colab T4 GPU
-(`notebooks/train_part1_t4.ipynb`).
+[uv](https://docs.astral.sh/uv/).
 
 ```bash
-uv sync                    # Part 2 only
-uv sync --extra part1      # Part 1 and Part 2 (adds jieba, pypinyin, pykakasi, zhconv, scikit-learn, matplotlib)
+uv sync                            # Python env for both parts
+.venv/bin/wsbench check            # offline checks for both parts: no LLM, no GPU, no Docker (seconds)
+.venv/bin/wsbench sandbox-build    # every sandbox image (Part 2's, and Part 1's on top of them)
+.venv/bin/wsbench preflight        # Docker, images, logins and keys, and prepared targets for both parts
 ```
 
 Credentials are the user's. Copy `.env.example` to a git-ignored `.env` and fill in only what you need, or use
-`codex login` and `claude setup-token`. Then follow the quick start in [`docs/PART1.md`](docs/PART1.md) or
-[`docs/PART2.md`](docs/PART2.md).
+`codex login` and `claude setup-token`.
 
-Fast checks after a change (no LLM usage):
+Each part then prepares its own targets, and this is where the two differ:
+
+* **Part 1 builds its targets.** `wsbench part1 build-corpora` on the Mac, then train the four models on a Colab
+  T4 GPU with `notebooks/train_part1_t4.ipynb` and unzip its `part1_trained_models.zip` at the repo root. The
+  notebook clones this private repository, so give it a GitHub token or copy the repo to Drive. Training on the
+  Mac also works (`wsbench part1 train`, then `package`), but it is slower and its models are not bit-identical
+  to the reported ones.
+* **Part 2 downloads its targets.** `wsbench part2 prepare`, then `wsbench part2 baseline` (GPU).
+
+`wsbench preflight` says which of these steps is still missing. Details are in each part's quick start.
+
+---
+
+## Run experiments
 
 ```bash
-.venv/bin/wsbench -h
-.venv/bin/wsbench editors
-.venv/bin/wsbench part1 -h
-.venv/bin/python tests/test_part1.py
+# Part 1: weight-space identification
+.venv/bin/wsbench part1 run --target model_a --evaluator claude_opus --attempt 1
+.venv/bin/wsbench part1 grid                   # 4 targets x 2 attempts, for claude_opus and claude_fable
+.venv/bin/wsbench part1 audit
+.venv/bin/wsbench part1 report
+.venv/bin/wsbench part1 figures
+
+# Part 2: weight-space improvement
+.venv/bin/wsbench part2 run --bench boolq --editor claude --attempt 1
+.venv/bin/wsbench part2 grid --bench gsm8k boolq --editor codex claude
+.venv/bin/wsbench part2 audit
+.venv/bin/wsbench part2 report
 ```
+
+`wsbench part1 -h` and `wsbench part2 -h` list every command. `--config` may go before or after the subcommand.
+Part 1 uses `configs/part1.yaml`. Part 2 uses `configs/default.yaml`, or its variants `thinking.yaml` and
+`budget50.yaml`. Each part refuses the other's config. The older Part 2 forms without `part2` (`wsbench run ...`)
+still work.
 
 ---
 
@@ -56,7 +82,8 @@ Fast checks after a change (no LLM usage):
 
 ```
 wsbench/                 Part 2 harness (host side). See docs/PART2.md.
-  cli.py                 all commands. `wsbench part1 ...` is routed to wsbench/part1/cli.py
+  cli.py                 shared commands (sandbox-build, check, preflight) and `wsbench part2 ...`.
+                         `wsbench part1 ...` is routed to wsbench/part1/cli.py
   part1/                 Part 1 pipeline. See docs/PART1.md.
 sandbox/                 sandbox side
   Dockerfile, TASK_TURNS_TEMPLATE.md, wsb/kernel.py, proxy/, forwarder/      Part 2

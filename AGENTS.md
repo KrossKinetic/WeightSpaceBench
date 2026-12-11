@@ -9,23 +9,26 @@ changing before changing anything.
 
 - **Never commit secrets or outputs:** `.env` (Claude token), `runs*/`, `results*/`, `data/`, `models*/` and any
   `agent_home/` folder (CLI logins). `.gitignore` covers them; don't weaken it.
-- **Don't start long GPU jobs unasked.** `baseline`, `run`, `grid` and `finalize` (and their `wsbench part1`
-  counterparts, plus `part1 train`) take minutes to many hours and share the GPU with any run in progress.
-  Give the user the exact command instead.
+- **Don't start long GPU jobs unasked.** `baseline`, `run`, `grid` and `finalize` (in either part), Part 2's
+  `selftest` and `part1 train` take minutes to many hours and share the GPU with any run in progress. Give the
+  user the exact command instead.
 - **Keep the existing protocol comparable.** Don't change behaviour under `configs/default.yaml` (Part 2) or
   `configs/part1.yaml` (Part 1); add a new config (`extends: default.yaml`) and new registry entries instead.
   Work on a branch.
-- **`--config` goes before the subcommand:** `.venv/bin/wsbench --config configs/thinking.yaml run ...`.
+- **Commands are grouped by part:** `wsbench part1 ...` and `wsbench part2 ...`, plus the shared `sandbox-build`,
+  `check` and `preflight`. `--config` may go before or after the subcommand
+  (`.venv/bin/wsbench part2 --config configs/thinking.yaml run ...`), and each part refuses the other's config.
+- **Keep the Colab notebook working.** `notebooks/train_part1_t4.ipynb` imports `wsbench/part1/{model,train,
+  ground_truth,baseline}.py` on Colab with only numpy and torch. Keep those modules and both `__init__.py` files
+  free of other imports, keep their function signatures, and don't move `models/part1/` or
+  `models_sandbox/part1/` (the notebook's zip unpacks there).
 - **Logins are the user's.** `codex login` and `claude setup-token` must be done by a person.
 
 ## Fast checks after a change (no LLM usage)
 
 ```bash
-.venv/bin/wsbench -h
-.venv/bin/wsbench editors
-.venv/bin/wsbench selftest --bench boolq          # needs Docker running
-.venv/bin/wsbench part1 -h
-.venv/bin/python tests/test_part1.py              # needs `uv sync --extra part1`
+.venv/bin/wsbench check                           # both parts, seconds: configs, task text, Part 1 tests + selftest
+.venv/bin/wsbench part2 selftest --bench boolq    # slower: needs Docker and the d1 model, runs GPU evaluations
 ```
 
 ## Where things are

@@ -128,7 +128,7 @@ def score_prediction(parsed: dict, truth_heads_entry: dict, *, induct_threshold:
 
 def build_report(cfg: dict) -> Path:
     """Aggregate all completed Part 1 runs and baselines into Markdown, CSV, JSON, and audit checklist."""
-    from ..config import ROOT, p
+    from ..config import p, part1_sandbox_models
 
     runs_root = p(cfg, "runs")
     models_root = p(cfg, "models")
@@ -137,7 +137,7 @@ def build_report(cfg: dict) -> Path:
 
     heads_path = models_root / "heads.json"
     heads_data = json.loads(heads_path.read_text()) if heads_path.exists() else {}
-    sb_models_dir = ROOT / "models_sandbox" / "part1"
+    sb_models_dir = part1_sandbox_models(cfg)
     induct_thr = float(cfg["part1"]["ground_truth"]["induct_threshold"])
 
     baseline_res = None
