@@ -109,3 +109,7 @@ NOTICE.md                attribution for prompts and code adapted from MIT CSAIL
 * Target models: Qwen3.5-0.8B (Qwen) and d1-omni-600M (Liquid AI). Datasets: GSM8K, IFEval, BoolQ, MASSIVE.
 
 Built for a CSE354 final project by Manas Singh (Part 2) and Jinyu Yang (Part 1).
+
+---
+
+Using an AI agent to set the project up? Point it here: [AGENTS.md](AGENTS.md)
