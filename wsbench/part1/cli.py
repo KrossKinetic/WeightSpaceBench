@@ -13,6 +13,17 @@ from .corpora import CORPORA
 
 
 def _load_part1_cfg(config_path: str | None) -> dict:
+    # Ensure Docker Desktop / OrbStack / Homebrew bin dirs are visible even from non-login shells.
+    extra_bins = [
+        "/Applications/Docker.app/Contents/Resources/bin",
+        str(Path.home() / ".orbstack" / "bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    ]
+    cur = os.environ.get("PATH", "").split(os.pathsep)
+    add = [d for d in extra_bins if d not in cur and Path(d).is_dir()]
+    if add:
+        os.environ["PATH"] = os.pathsep.join(cur + add)
     return load_config(config_path or (ROOT / "configs" / "part1.yaml"))
 
 
