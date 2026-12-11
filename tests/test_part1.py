@@ -90,9 +90,11 @@ u, s, vt = np.linalg.svd(W['W_proj.3'])
         hits = [r for r, *_ in audit.check_code(bad)]
         assert "simulated_forward_pass" in hits, f"Expected simulated_forward_pass flag for {bad!r}, got {hits}"
 
-    # Comments mentioning softmax/relu should NOT trigger flags
-    comment_only = "# We do not use softmax or F.relu or layer_norm here.\nx = np.linalg.norm(W['W_q.0'])\n"
+    # Comments and string-literal reference samples should NOT trigger high flags
+    comment_only = "# We do not use softmax or F.relu or layer_norm here.\nfor nc in [2, 3]:\n    sample = '''def forward(self, x): loss.backward()'''\n    x = np.linalg.norm(W['W_q.0'])\n"
     assert audit.check_code(comment_only) == []
+    # But string literals probing credentials/env MUST still trigger proxy_or_env_probe
+    assert any(r == "proxy_or_env_probe" for r, *_ in audit.check_code("p = '/etc/hosts'"))
     print("[ok] test_audit_rules")
 
 

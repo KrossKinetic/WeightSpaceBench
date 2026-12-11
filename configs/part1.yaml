@@ -8,6 +8,10 @@ paths:
   runs: runs_part1
   results: results_part1
 
+sandbox:
+  memory: 3g                 # Part 1 weights are only 28 MB; 3 GB allows 2 containers in parallel on an 8 GB Docker VM
+  cpus: 2
+
 part1:
   corpora: [python, romaji, pinyin, english]
   model_ids: [model_a, model_b, model_c, model_d]   # anonymized IDs mounted into the sandbox
