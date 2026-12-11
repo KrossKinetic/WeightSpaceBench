@@ -81,7 +81,7 @@ Manual transcript audits exposed exact, non-trivial failure mechanisms rather th
 * **The $K - 1$ shift-invariance off-by-one trap (`model_d`, Opus Attempt 2, `romaji → english`):** Opus accurately measured Romaji's 24-dimensional `W_proj.3` spectrum (`0..22` copied by `L3H4` + character-like `dir 23`), then mistakenly applied softmax shift-invariance to the *24 active* tokens ($24 - 1 = 23$) instead of the *28 vocabulary rows*—forgetting that suppressing the 4 unused rows (`l, q, v, x`) allows 24 active symbols to span all 24 readout directions.
 * **Linear cancellation of ReLU-gated Python indentation (`model_c`, Fable Attempt 2, `python → english`):** Fable located all 4 copying heads and observed `254–605` MLP neurons reading broad separator `#2`, yet rejected Python because linearized self-transition matrices (`W_proj @ W_fc`, without ReLU gating) showed no positive `space → space` bias. In normalized Python, `space → space` is strongly promoted at line starts (indentation) and forbidden mid-line (interior spaces collapsed to 1), causing linear summaries to cancel out the nonlinear indentation circuit.
 
-Full figures, LaTeX tables, and verbatim transcript excerpts can be regenerated locally into `results_part1/figures/`, `results_part1/paper_tables.md`, and `results_part1/reasoning_audit.md` via `.venv/bin/wsbench part1 figures`.
+Full figures, LaTeX tables, and verbatim transcript excerpts can be regenerated locally into `results_part1/figures/`, `results_part1/paper_tables.md`, and `results_part1/reasoning_audit.md` via `.venv/bin/wsbench part1 figures`. For deeper analysis of design tradeoffs, model behavior, mechanistic failure modes, and scaling implications, see [`docs/PART1_DISCUSSION.md`](PART1_DISCUSSION.md).
 
 ---
 
@@ -184,8 +184,10 @@ All four corpora are normalized with MIT Exp 3's exact `normalize()` function (`
 |---|---|---|---:|---:|---:|---|
 | `python` | `codeparrot/codeparrot-clean` (fallback: `the-stack-smol` / local) | Strip comments & docstrings via `ast.unparse`, then `normalize()` | 3.930 | 46.5 / 5.05 | 86.8% | none |
 | `romaji` | `globis-university/aozorabunko-clean` | Strip ruby/editorial notes, convert to space-separated Hepburn romaji via `pykakasi`, then `normalize()` | 3.953 | 185.3 / 5.41 | 0.0% | `l, q, v, x` |
-| `pinyin` | `wikimedia/wikipedia` (`20231101.zh`) | Convert to Simplified Chinese (`zhconv`), segment words via `jieba`, convert to tone-stripped Pinyin via `pypinyin` (`ü → v`), drop Latin-heavy noise, then `normalize()` | 4.118 | 194.2 / 5.70 | 0.0% | none |
-| `english` | `wikimedia/wikipedia` (`20231101.en`) | Prose articles via `normalize()` | 4.171 | 212.6 / 5.07 | 0.0% | none (`q` = 0.086%) |
+| `pinyin` | `wikimedia/wikipedia` (`20231101.zh`) | Convert to Simplified Chinese (`zhconv`), segment words via `jieba`, convert to tone-stripped Pinyin via `pypinyin` (`ü → v`), drop Latin-heavy noise, then `normalize()` | 4.118 | 144.1 / 5.70 | 0.0% | none |
+| `english` | `wikimedia/wikipedia` (`20231101.en`) | Prose articles via `normalize()` | 4.171 | 200.9 / 5.07 | 24.4%* | none (`q` = 0.086%) |
+
+*\*Wikipedia English contains leading 1–2 space indentations on bulleted "See also" and reference list lines, which `normalize()` preserves (compared to 4-space block indentation on 86.8% of Python lines).*
 
 ### Target architecture & exposed tensors (`wsbench/part1/model.py`)
 
@@ -342,6 +344,7 @@ Re-running `run` or `grid` skips completed attempts automatically and resumes in
 ```
 configs/part1.yaml              Part 1 config (extends default.yaml; isolated paths & evaluators)
 docs/PART1.md                   This document (Part 1 reference & summary of findings)
+docs/PART1_DISCUSSION.md        In-depth discussion: design tradeoffs, model behavior, mechanistic analysis & scaling
 notebooks/train_part1_t4.ipynb  Self-contained Colab T4 training, ground-truth & packaging notebook
 sandbox/
   Dockerfile.part1              Adds scipy, scikit-learn, and forensics_kernel.py on wsbench-sandbox
